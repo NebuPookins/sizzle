@@ -601,7 +601,7 @@ impl KanbanBoardWidget {
         desc_row.append(&desc_view);
 
         // ── Project (searchable, with icons and substring matching) ─────────
-        let (project_names, display_names): (Vec<String>, Vec<String>) = {
+        let project_choices = {
             let projs = self.projects.borrow();
             let all_meta = self.store.get_all_metadata();
             let mut sorted: Vec<&ScannedProject> = projs.iter().collect();
@@ -609,25 +609,16 @@ impl KanbanBoardWidget {
                 let meta = all_meta.get(&p.path);
                 crate::project_sort_key(p, meta, false)
             });
-            let names: Vec<String> = sorted.iter().map(|p| p.name.clone()).collect();
-            let display: Vec<String> = sorted
-                .iter()
-                .map(|p| {
-                    let meta = all_meta.get(&p.path);
-                    let prefix = match meta.and_then(|m| m.marker.as_deref()) {
-                        Some("favorite") => "\u{2605} ",
-                        Some("ignored") => "\u{1F5D1} ",
-                        _ => "",
-                    };
-                    format!("{}{}", prefix, p.name)
-                })
-                .collect();
-            (names, display)
+            ProjectChoices::new(&sorted, |p| {
+                match all_meta.get(&p.path).and_then(|m| m.marker.as_deref()) {
+                    Some("favorite") => "\u{2605} ",
+                    Some("ignored") => "\u{1F5D1} ",
+                    _ => "",
+                }
+            })
         };
 
-        let project_strings: Vec<&str> = std::iter::once("None")
-            .chain(display_names.iter().map(|s| s.as_str()))
-            .collect();
+        let project_strings: Vec<&str> = project_choices.labels().collect();
         let project_list = StringList::new(&project_strings);
         let project_dropdown = DropDown::builder()
             .model(&project_list)
@@ -639,14 +630,12 @@ impl KanbanBoardWidget {
             gtk4::Expression::NONE,
             "string",
         )));
-        if let Some(ref c) = existing {
-            if let Some(ref pp) = c.project_path {
-                if let Some(idx) = project_names.iter().position(|n| {
-                    self.projects.borrow().iter().any(|p| p.path == *pp && p.name == *n)
-                }) {
-                    project_dropdown.set_selected((idx + 1) as u32);
-                }
-            }
+        if let Some(pos) = existing
+            .as_ref()
+            .and_then(|c| c.project_path.as_deref())
+            .and_then(|pp| project_choices.position_of(pp))
+        {
+            project_dropdown.set_selected(pos);
         }
         let proj_row = GtkBox::new(gtk4::Orientation::Vertical, 2);
         proj_row.set_margin_start(12);
@@ -767,14 +756,9 @@ impl KanbanBoardWidget {
             let description = desc_buf
                 .text(&desc_buf.start_iter(), &desc_buf.end_iter(), false)
                 .to_string();
-            let proj_idx = project_dropdown.selected() as usize;
-            let project_path = if proj_idx == 0 {
-                None
-            } else {
-                let projs = self2.projects.borrow();
-                let name = project_names.get(proj_idx - 1).cloned();
-                name.and_then(|n| projs.iter().find(|p| p.name == n).map(|p| p.path.clone()))
-            };
+            let project_path = project_choices
+                .path_at(project_dropdown.selected())
+                .map(str::to_string);
 
             let agent_idx = agent_dropdown.selected() as usize;
             let assigned_agent = if agent_idx == 0 {
@@ -2025,6 +2009,62 @@ impl KanbanBoardWidget {
     }
 }
 
+// ── Project dropdown choices ────────────────────────────────────────────────
+
+/// The card dialog's project dropdown model: a leading "None" entry followed
+/// by one entry per project, index-aligned with the dropdown positions.
+///
+/// Selections are resolved by position to the project's *path*, never by its
+/// display name: project names are just directory basenames, so two projects
+/// such as `~/work/api` and `~/oss/api` share a name, and a name lookup would
+/// silently attach the card (and create its git worktree) in the wrong repo.
+/// Colliding names are labelled with their path so the user can tell them apart.
+struct ProjectChoices {
+    /// `(label, path)` per project, in dropdown order (after "None").
+    entries: Vec<(String, String)>,
+}
+
+impl ProjectChoices {
+    const NONE_LABEL: &'static str = "None";
+
+    fn new(projects: &[&ScannedProject], prefix: impl Fn(&ScannedProject) -> &'static str) -> Self {
+        let mut name_counts: HashMap<&str, usize> = HashMap::new();
+        for p in projects {
+            *name_counts.entry(p.name.as_str()).or_default() += 1;
+        }
+        let entries = projects
+            .iter()
+            .map(|p| {
+                let label = if name_counts[p.name.as_str()] > 1 {
+                    format!("{}{} ({})", prefix(p), p.name, p.path)
+                } else {
+                    format!("{}{}", prefix(p), p.name)
+                };
+                (label, p.path.clone())
+            })
+            .collect();
+        Self { entries }
+    }
+
+    /// Dropdown labels, starting with the "None" entry.
+    fn labels(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(Self::NONE_LABEL).chain(self.entries.iter().map(|(label, _)| label.as_str()))
+    }
+
+    /// The project path at dropdown position `pos`, or `None` for the "None"
+    /// entry (position 0) or an out-of-range / unset position.
+    fn path_at(&self, pos: u32) -> Option<&str> {
+        let idx = usize::try_from(pos).ok()?.checked_sub(1)?;
+        self.entries.get(idx).map(|(_, path)| path.as_str())
+    }
+
+    /// The dropdown position of the project at `path`, if it is listed.
+    fn position_of(&self, path: &str) -> Option<u32> {
+        let idx = self.entries.iter().position(|(_, p)| p == path)?;
+        u32::try_from(idx + 1).ok()
+    }
+}
+
 // ── Slugify helper ──────────────────────────────────────────────────────────
 
 /// Whether `worktree` is a card worktree that can be reused for `project`: it
@@ -2103,5 +2143,49 @@ mod worktree_reuse_tests {
         assert!(!is_usable_worktree(wt.to_str().unwrap(), new_project.to_str().unwrap()));
         std::fs::remove_dir_all(&old_project).unwrap();
         std::fs::remove_dir_all(&new_project).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod project_choices_tests {
+    use super::ProjectChoices;
+    use sizzle_core::ScannedProject;
+
+    fn project(name: &str, path: &str) -> ScannedProject {
+        ScannedProject {
+            name: name.into(),
+            path: path.into(),
+            readme_files: vec![],
+            detected_tags: vec![],
+        }
+    }
+
+    fn choices(projects: &[ScannedProject]) -> ProjectChoices {
+        let refs: Vec<&ScannedProject> = projects.iter().collect();
+        ProjectChoices::new(&refs, |_| "")
+    }
+
+    #[test]
+    fn same_named_projects_resolve_to_their_own_paths() {
+        let c = choices(&[project("api", "/work/api"), project("api", "/oss/api")]);
+        assert_eq!(c.path_at(1), Some("/work/api"));
+        assert_eq!(c.path_at(2), Some("/oss/api"));
+        assert_eq!(c.position_of("/oss/api"), Some(2));
+    }
+
+    #[test]
+    fn same_named_projects_get_distinct_labels() {
+        let c = choices(&[project("api", "/work/api"), project("api", "/oss/api"), project("web", "/web")]);
+        let labels: Vec<&str> = c.labels().collect();
+        assert_eq!(labels, vec!["None", "api (/work/api)", "api (/oss/api)", "web"]);
+    }
+
+    #[test]
+    fn none_entry_and_out_of_range_positions_have_no_path() {
+        let c = choices(&[project("web", "/web")]);
+        assert_eq!(c.path_at(0), None);
+        assert_eq!(c.path_at(2), None);
+        assert_eq!(c.path_at(gtk4::INVALID_LIST_POSITION), None);
+        assert_eq!(c.position_of("/missing"), None);
     }
 }
