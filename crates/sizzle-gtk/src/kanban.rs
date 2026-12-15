@@ -496,8 +496,7 @@ impl KanbanBoardWidget {
             let board = dbl_self.board.borrow();
             if let Some(card) = board.get_card(&dbl_cid) {
                 let proj_path = card.project_path.clone();
-                let working_dir = card.worktree_path.clone()
-                    .or_else(|| card.project_path.clone());
+                let working_dir = card_working_dir(card);
                 log::info!("[kanban] Double-click: Run with Agent for card {}", dbl_cid);
                 if let Some(ref agent) = card.assigned_agent {
                     if let Some(ref cb) = *dbl_self.on_launch_agent.borrow() {
@@ -767,68 +766,25 @@ impl KanbanBoardWidget {
                 agent_names.get(agent_idx).cloned()
             };
 
-            // Reuse the card's current worktree when it is still usable for the
-            // selected project: re-saving an edited card would otherwise add a
-            // fresh branch and worktree on every save, orphaning the previous
-            // one on disk. Read from the board (not the dialog's snapshot) so
-            // the decision reflects the card as it is now.
-            let has_usable_worktree = edit_card_id_owned.as_deref().is_some_and(|cid| {
-                let board = self2.board.borrow();
-                let current = board.get_card(cid).and_then(|c| c.worktree_path.as_deref());
-                matches!((current, project_path.as_deref()), (Some(wt), Some(pp)) if is_usable_worktree(wt, pp))
-            });
-            let create_wt = !has_usable_worktree
-                && wt_checkbtn.is_active()
-                && project_path.is_some();
-            let worktree_path = if create_wt {
-                // Build a worktree path from the project dir and branch name.
-                // The short id is appended to (not just the slug) both the
-                // directory name and the branch name: a title with no
-                // alphanumeric characters (e.g. "???") slugifies to "", which
-                // would otherwise make the worktree dir resolve to
-                // `.sizzle-worktrees` itself — deleting that "worktree" later
-                // (`rm -rf`) would then wipe out every other card's worktree
-                // living alongside it. The id also keeps same-titled cards
-                // from colliding on one directory.
-                let slug = slugify(&title);
-                let short_id = &uuid::Uuid::new_v4().to_string()[..8];
-                let dir_name = if slug.is_empty() { short_id.to_string() } else { format!("{}-{}", slug, short_id) };
-                let base = std::path::Path::new(project_path.as_ref().unwrap());
-                let worktree_dir = base.join(".sizzle-worktrees").join(&dir_name);
-                let worktree_dir_str = worktree_dir.to_string_lossy().to_string();
-
-                // Attempt to create the branch and worktree. Skip the slug
-                // segment entirely when empty rather than leaving a blank
-                // path component, which git rejects in ref names.
-                let branch_name = if slug.is_empty() {
-                    format!("card/{}", short_id)
-                } else {
-                    format!("card/{}/{}", slug, short_id)
-                };
-                let repo_dir = project_path.as_ref().unwrap();
-                let git_result = std::process::Command::new("git")
-                    .args(["-C", repo_dir, "worktree", "add"])
-                    .arg(&worktree_dir_str)
-                    .arg("-b")
-                    .arg(&branch_name)
-                    .output();
-                match git_result {
-                    Ok(out) if out.status.success() => {
-                        log::info!("[kanban] Created worktree at {}", worktree_dir_str);
-                        Some(worktree_dir_str)
-                    }
-                    Ok(out) => {
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        log::warn!("[kanban] git worktree add failed: {}", stderr);
-                        None
-                    }
-                    Err(e) => {
-                        log::warn!("[kanban] git worktree add error: {}", e);
-                        None
-                    }
-                }
-            } else {
-                None
+            // Decide from the card as it is on the board now (not the dialog's
+            // snapshot). Selecting no project while editing keeps the card's
+            // existing project, which may be stale (no longer scanned).
+            let (current_project, current_worktree) = edit_card_id_owned
+                .as_deref()
+                .and_then(|cid| {
+                    self2.board.borrow().get_card(cid)
+                        .map(|c| (c.project_path.clone(), c.worktree_path.clone()))
+                })
+                .unwrap_or_default();
+            let project_path = project_path.or(current_project);
+            let worktree_path = match plan_worktree(
+                current_worktree.as_deref(),
+                project_path.as_deref(),
+                wt_checkbtn.is_active(),
+            ) {
+                WorktreePlan::Keep(wt) => Some(wt.to_string()),
+                WorktreePlan::Create(project) => create_card_worktree(project, &title),
+                WorktreePlan::NoWorktree => None,
             };
 
             if is_edit {
@@ -837,13 +793,9 @@ impl KanbanBoardWidget {
                     if let Some(card) = board.get_card_mut(cid) {
                         card.title = title;
                         card.description = description;
-                        if let Some(pp) = project_path {
-                            card.project_path = Some(pp);
-                        }
+                        card.project_path = project_path;
                         card.assigned_agent = assigned_agent;
-                        if let Some(wt) = worktree_path {
-                            card.worktree_path = Some(wt);
-                        }
+                        card.worktree_path = worktree_path;
                     }
                 }
             } else {
@@ -1099,8 +1051,7 @@ impl KanbanBoardWidget {
             let board = self_run.board.borrow();
             if let Some(card) = board.get_card(&cid_run) {
                 let proj_path = card.project_path.clone();
-                let working_dir = card.worktree_path.clone()
-                    .or_else(|| card.project_path.clone());
+                let working_dir = card_working_dir(card);
                 log::info!("[kanban] Run with Agent: proj_path={:?}, working_dir={:?}, agent={:?}",
                     proj_path, working_dir, card.assigned_agent);
                 if let Some(ref agent) = card.assigned_agent {
@@ -2065,7 +2016,98 @@ impl ProjectChoices {
     }
 }
 
-// ── Slugify helper ──────────────────────────────────────────────────────────
+// ── Card worktrees ──────────────────────────────────────────────────────────
+
+/// What saving the card dialog should do about a card's worktree.
+#[derive(Debug, PartialEq, Eq)]
+enum WorktreePlan<'a> {
+    /// Keep the card's existing worktree.
+    Keep(&'a str),
+    /// Create a fresh worktree in this project.
+    Create(&'a str),
+    /// The card runs directly in its project directory (or nowhere).
+    NoWorktree,
+}
+
+/// Plan a card's worktree on save. A still-usable worktree is always kept, so
+/// re-saving never orphans it. Otherwise the existing path is dropped rather
+/// than carried over: a worktree left over from a previously selected project
+/// (or deleted from disk) would make agents launch in the wrong repository
+/// (or a missing directory).
+fn plan_worktree<'a>(
+    current: Option<&'a str>,
+    project: Option<&'a str>,
+    wanted: bool,
+) -> WorktreePlan<'a> {
+    match (current, project) {
+        (Some(wt), Some(p)) if is_usable_worktree(wt, p) => WorktreePlan::Keep(wt),
+        (_, Some(p)) if wanted => WorktreePlan::Create(p),
+        _ => WorktreePlan::NoWorktree,
+    }
+}
+
+/// Create a new branch and worktree for a card titled `title` under
+/// `project`'s `.sizzle-worktrees` directory, returning its path on success.
+fn create_card_worktree(project: &str, title: &str) -> Option<String> {
+    // Build a worktree path from the project dir and branch name.
+    // The short id is appended to (not just the slug) both the
+    // directory name and the branch name: a title with no
+    // alphanumeric characters (e.g. "???") slugifies to "", which
+    // would otherwise make the worktree dir resolve to
+    // `.sizzle-worktrees` itself — deleting that "worktree" later
+    // (`rm -rf`) would then wipe out every other card's worktree
+    // living alongside it. The id also keeps same-titled cards
+    // from colliding on one directory.
+    let slug = slugify(title);
+    let short_id = &uuid::Uuid::new_v4().to_string()[..8];
+    let dir_name = if slug.is_empty() { short_id.to_string() } else { format!("{}-{}", slug, short_id) };
+    let base = Path::new(project);
+    let worktree_dir = base.join(".sizzle-worktrees").join(&dir_name);
+    let worktree_dir_str = worktree_dir.to_string_lossy().to_string();
+
+    // Attempt to create the branch and worktree. Skip the slug
+    // segment entirely when empty rather than leaving a blank
+    // path component, which git rejects in ref names.
+    let branch_name = if slug.is_empty() {
+        format!("card/{}", short_id)
+    } else {
+        format!("card/{}/{}", slug, short_id)
+    };
+    let git_result = std::process::Command::new("git")
+        .args(["-C", project, "worktree", "add"])
+        .arg(&worktree_dir_str)
+        .arg("-b")
+        .arg(&branch_name)
+        .output();
+    match git_result {
+        Ok(out) if out.status.success() => {
+            log::info!("[kanban] Created worktree at {}", worktree_dir_str);
+            Some(worktree_dir_str)
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            log::warn!("[kanban] git worktree add failed: {}", stderr);
+            None
+        }
+        Err(e) => {
+            log::warn!("[kanban] git worktree add error: {}", e);
+            None
+        }
+    }
+}
+
+/// The directory an agent for `card` should run in: its worktree while that is
+/// still usable for the card's project, otherwise the project itself. Checked
+/// at launch because a worktree can be deleted (or the card's project changed)
+/// after the card was last saved.
+fn card_working_dir(card: &KanbanCard) -> Option<String> {
+    let project = card.project_path.as_deref()?;
+    let worktree = card
+        .worktree_path
+        .as_deref()
+        .filter(|wt| is_usable_worktree(wt, project));
+    Some(worktree.unwrap_or(project).to_string())
+}
 
 /// Whether `worktree` is a card worktree that can be reused for `project`: it
 /// must still exist on disk and live in that project's `.sizzle-worktrees`
@@ -2074,6 +2116,8 @@ fn is_usable_worktree(worktree: &str, project: &str) -> bool {
     let worktree = Path::new(worktree);
     worktree.starts_with(Path::new(project).join(".sizzle-worktrees")) && worktree.is_dir()
 }
+
+// ── Slugify helper ──────────────────────────────────────────────────────────
 
 fn slugify(s: &str) -> String {
     s.to_lowercase()
@@ -2109,7 +2153,8 @@ mod slugify_tests {
 
 #[cfg(test)]
 mod worktree_reuse_tests {
-    use super::is_usable_worktree;
+    use super::{card_working_dir, is_usable_worktree, plan_worktree, WorktreePlan};
+    use sizzle_core::kanban::KanbanCard;
 
     fn fresh_project(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir()
@@ -2143,6 +2188,76 @@ mod worktree_reuse_tests {
         assert!(!is_usable_worktree(wt.to_str().unwrap(), new_project.to_str().unwrap()));
         std::fs::remove_dir_all(&old_project).unwrap();
         std::fs::remove_dir_all(&new_project).unwrap();
+    }
+
+    #[test]
+    fn plan_keeps_a_usable_worktree_even_when_unchecked() {
+        let project = fresh_project("plan-keep");
+        let wt = project.join(".sizzle-worktrees/card-1");
+        let (wt, p) = (wt.to_str().unwrap(), project.to_str().unwrap());
+        assert_eq!(plan_worktree(Some(wt), Some(p), false), WorktreePlan::Keep(wt));
+        assert_eq!(plan_worktree(Some(wt), Some(p), true), WorktreePlan::Keep(wt));
+        std::fs::remove_dir_all(&project).unwrap();
+    }
+
+    #[test]
+    fn plan_drops_another_projects_worktree_when_unchecked() {
+        let old_project = fresh_project("plan-old");
+        let new_project = fresh_project("plan-new");
+        let wt = old_project.join(".sizzle-worktrees/card-1");
+        let (wt, p) = (wt.to_str().unwrap(), new_project.to_str().unwrap());
+        assert_eq!(plan_worktree(Some(wt), Some(p), false), WorktreePlan::NoWorktree);
+        assert_eq!(plan_worktree(Some(wt), Some(p), true), WorktreePlan::Create(p));
+        std::fs::remove_dir_all(&old_project).unwrap();
+        std::fs::remove_dir_all(&new_project).unwrap();
+    }
+
+    #[test]
+    fn plan_drops_a_deleted_worktree_when_unchecked() {
+        let project = fresh_project("plan-deleted");
+        let wt = project.join(".sizzle-worktrees/card-1");
+        std::fs::remove_dir_all(&wt).unwrap();
+        let (wt, p) = (wt.to_str().unwrap(), project.to_str().unwrap());
+        assert_eq!(plan_worktree(Some(wt), Some(p), false), WorktreePlan::NoWorktree);
+        std::fs::remove_dir_all(&project).unwrap();
+    }
+
+    fn card(project: &str, worktree: &str) -> KanbanCard {
+        KanbanCard {
+            id: "c".into(),
+            title: "t".into(),
+            description: String::new(),
+            project_path: Some(project.into()),
+            assigned_agent: None,
+            worktree_path: Some(worktree.into()),
+            column_id: "col".into(),
+            position: 0.0,
+        }
+    }
+
+    #[test]
+    fn agent_runs_in_a_usable_worktree() {
+        let project = fresh_project("launch-usable");
+        let wt = project.join(".sizzle-worktrees/card-1");
+        let c = card(project.to_str().unwrap(), wt.to_str().unwrap());
+        assert_eq!(card_working_dir(&c).as_deref(), wt.to_str());
+        std::fs::remove_dir_all(&project).unwrap();
+    }
+
+    #[test]
+    fn agent_falls_back_to_the_project_when_the_worktree_is_gone() {
+        let project = fresh_project("launch-gone");
+        let wt = project.join(".sizzle-worktrees/card-1");
+        std::fs::remove_dir_all(&wt).unwrap();
+        let c = card(project.to_str().unwrap(), wt.to_str().unwrap());
+        assert_eq!(card_working_dir(&c).as_deref(), project.to_str());
+        std::fs::remove_dir_all(&project).unwrap();
+    }
+
+    #[test]
+    fn plan_without_a_project_has_no_worktree() {
+        assert_eq!(plan_worktree(None, None, true), WorktreePlan::NoWorktree);
+        assert_eq!(plan_worktree(Some("/tmp/x"), None, true), WorktreePlan::NoWorktree);
     }
 }
 
