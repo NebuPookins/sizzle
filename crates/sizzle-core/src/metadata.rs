@@ -263,6 +263,7 @@ impl MetadataStore {
         let retained = result.len();
         if retained != before {
             log::info!("[sizzle]   removed {} non-existent paths", before - retained);
+            changed = true;
         }
 
         for meta in result.values_mut() {
@@ -479,6 +480,31 @@ mod tests {
         let cached = store.read_db();
         assert!(cached.projects.contains_key("persisted"));
         assert!(!cached.projects.contains_key("unsaved"));
+
+        fs::remove_dir_all(config_dir).unwrap();
+    }
+
+    #[test]
+    fn get_all_metadata_persists_removed_project_paths() {
+        let config_dir = test_dir();
+        let existing_dir = config_dir.join("existing-project");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let missing_path = config_dir.join("missing-project");
+        let store = MetadataStore::new(config_dir.clone());
+        store.write_db(&DB {
+            projects: HashMap::from([
+                (existing_dir.to_string_lossy().to_string(), ProjectMeta::default()),
+                (missing_path.to_string_lossy().to_string(), ProjectMeta::default()),
+            ]),
+            ..DB::default()
+        }).unwrap();
+
+        let metadata = store.get_all_metadata();
+
+        assert!(metadata.contains_key(&existing_dir.to_string_lossy().to_string()));
+        assert!(!metadata.contains_key(&missing_path.to_string_lossy().to_string()));
+        let persisted: DB = serde_json::from_str(&fs::read_to_string(&store.db_path).unwrap()).unwrap();
+        assert!(!persisted.projects.contains_key(&missing_path.to_string_lossy().to_string()));
 
         fs::remove_dir_all(config_dir).unwrap();
     }
