@@ -3,6 +3,8 @@ pub mod scanner;
 pub mod git;
 pub mod files;
 pub mod kanban;
+pub mod claude_status;
+pub mod claude_hooks;
 
 pub use metadata::{
     MetadataStore, ProjectMeta, ProjectTag, ProjectTagOverride, ProjectMarker,

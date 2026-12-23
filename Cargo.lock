@@ -1740,6 +1740,7 @@ dependencies = [
  "chrono",
  "log",
  "portable-pty",
+ "rustix",
  "serde",
  "serde_json",
  "uuid",

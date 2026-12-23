@@ -7,7 +7,7 @@ mod project_list;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +23,8 @@ use gtk4::{
     WrapMode,
 };
 
+use sizzle_core::claude_hooks::{is_claude_command, run_hook, HookServer};
+use sizzle_core::claude_status::AgentStatus;
 use sizzle_core::{scan_projects, AgentPreset, MetadataStore, ProjectMeta, ScanSettings, ScannedProject};
 use crate::kanban::KanbanBoardWidget;
 use crate::timer::TimerSlot;
@@ -107,6 +109,15 @@ struct AppState {
     /// 2-second timer can redraw them in-place (for the yellow → green
     /// transition) without recreating the entire list.
     status_dots: Rc<RefCell<Vec<DrawingArea>>>,
+    /// The status line of each project row, rebuilt by `populate_list` and
+    /// updated in place when a Claude session changes status.
+    status_lines: RefCell<Vec<StatusLine>>,
+    /// Set by the Claude hook listener (and by keystrokes answering a prompt)
+    /// when a session's status changes.
+    claude_status_changed: Arc<AtomicBool>,
+    /// Owned by `run`. Empty if the listener couldn't start; Claude then
+    /// launches without hooks.
+    claude_hooks: Weak<HookServer>,
     /// Kanban board widget, created once in build_ui.
     kanban_board: Option<KanbanBoardWidget>,
     /// File monitors watching scan root directories. Kept alive to prevent
@@ -132,6 +143,48 @@ struct AppState {
     git_refresh_in_progress: Arc<AtomicBool>,
 }
 
+/// The line under a project's name, and what it says when no Claude session in
+/// the project has a status.
+struct StatusLine {
+    project_path: String,
+    label: Label,
+    fallback_text: String,
+    fallback_class: &'static str,
+}
+
+impl StatusLine {
+    /// Show the most urgent `status`. The symbols and weight set waiting states
+    /// apart without relying on colour.
+    fn show(&self, status: Option<AgentStatus>) {
+        let (text, class) = match status {
+            None => (self.fallback_text.as_str(), self.fallback_class),
+            Some(AgentStatus::Working) => ("Claude · working", "project-time-running"),
+            Some(AgentStatus::YourTurn) => ("● Claude · your turn", "project-time-waiting"),
+            Some(AgentStatus::NeedsAnswer) => ("● Claude · needs answer", "project-time-waiting"),
+            Some(AgentStatus::NeedsApproval) => {
+                ("● Claude · needs approval", "project-time-waiting")
+            }
+            Some(AgentStatus::ApiError) => ("⚠ Claude · API error", "project-time-error"),
+        };
+        if self.label.text() != text {
+            self.label.set_text(text);
+        }
+        self.label.set_css_classes(&[class]);
+    }
+}
+
+/// The most urgent status among the project's live Claude terminals.
+fn project_claude_status(st: &AppState, project_path: &str) -> Option<AgentStatus> {
+    st.project_widgets.get(project_path).and_then(|pw| {
+        pw.borrow()
+            .terminals
+            .iter()
+            .filter(|t| t.is_alive())
+            .filter_map(|t| t.claude_status())
+            .max()
+    })
+}
+
 #[derive(Clone, Debug)]
 struct GitRefreshResult {
     dirty: bool,
@@ -152,12 +205,34 @@ type State = Rc<RefCell<AppState>>;
 // ── Entry ──────────────────────────────────────────────────────────────────
 
 pub fn run() {
+    // Claude Code runs `sizzle hook` for status reporting. This must come
+    // before anything that initialises GTK or writes to stdout.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "hook") {
+        run_hook();
+        return;
+    }
     env_logger::init();
+    let claude_status_changed = Arc::new(AtomicBool::new(false));
+    let claude_hooks = match HookServer::start(claude_status_changed.clone()) {
+        Ok(server) => Some(Rc::new(server)),
+        Err(e) => {
+            log::error!(
+                "[claude-hooks] listener failed to start; Claude will launch without status \
+                 hooks: {e} ({e:?})"
+            );
+            None
+        }
+    };
     let app = Application::builder()
         .application_id("net.nebupookins.sizzle")
         .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    app.connect_activate(build_ui);
+    // The UI only gets a weak reference, so that the server is dropped
+    // (removing its files) when `run` returns.
+    let hooks_weak = claude_hooks.as_ref().map_or_else(Weak::new, Rc::downgrade);
+    app.connect_activate(move |app| {
+        build_ui(app, hooks_weak.clone(), claude_status_changed.clone())
+    });
     install_app_icon();
     app.run();
 }
@@ -202,7 +277,11 @@ fn config_dir() -> PathBuf {
 
 // ── UI construction ────────────────────────────────────────────────────────
 
-fn build_ui(app: &Application) {
+fn build_ui(
+    app: &Application,
+    claude_hooks: Weak<HookServer>,
+    claude_status_changed: Arc<AtomicBool>,
+) {
     let store = Arc::new(MetadataStore::new(config_dir()));
     let settings = store.get_scan_settings();
     let projects = if settings.scan_roots.is_empty() {
@@ -340,6 +419,9 @@ fn build_ui(app: &Application) {
         repopulate: Arc::new(AtomicBool::new(false)),
         main_window: window.clone().upcast(),
         status_dots: Rc::new(RefCell::new(Vec::new())),
+        status_lines: RefCell::new(Vec::new()),
+        claude_status_changed,
+        claude_hooks,
         kanban_board: Some(kanban_board),
         file_monitors: Vec::new(),
         rescan_timer_id: TimerSlot::default(),
@@ -511,6 +593,16 @@ fn build_ui(app: &Application) {
         });
     }
 
+    // Claude status changes are applied to the existing rows, more often than
+    // the 2-second tick so that a waiting session shows up promptly.
+    {
+        let state = state.clone();
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            refresh_claude_status(&state.borrow());
+            glib::ControlFlow::Continue
+        });
+    }
+
     let timer_state = state.clone();
     glib::timeout_add_local(Duration::from_secs(2), move || {
         // Rebuild the left-pane list when a terminal has exited (child died
@@ -658,6 +750,16 @@ fn build_ui(app: &Application) {
          .project-time-running {
              font-size: 11px;
              color: #00ccee;
+         }
+         .project-time-waiting {
+             font-size: 11px;
+             font-weight: 700;
+             color: #ffd700;
+         }
+         .project-time-error {
+             font-size: 11px;
+             font-weight: 700;
+             color: #ff4444;
          }
          .project-tag {
              font-size: 9px;
@@ -1296,6 +1398,15 @@ fn apply_search_filter(st: &AppState) {
     }
 }
 
+fn refresh_claude_status(st: &AppState) {
+    if !st.claude_status_changed.swap(false, Ordering::Acquire) {
+        return;
+    }
+    for line in st.status_lines.borrow().iter() {
+        line.show(project_claude_status(st, &line.project_path));
+    }
+}
+
 fn populate_list(state: &State) {
     // Clean up dead terminal references before rebuilding, so the per-project
     // vec doesn't grow unbounded when tabs are closed or processes exit.
@@ -1307,6 +1418,7 @@ fn populate_list(state: &State) {
     // Clone the Rc so we can mutate the inner vec without needing &mut AppState.
     let dots_rc = st.status_dots.clone();
     dots_rc.borrow_mut().clear();
+    st.status_lines.borrow_mut().clear();
     // Take the previous badges so a rebuild preserves each project's last-known
     // dirty state until the next background refresh lands.
     let git_badges_rc = st.git_badges.clone();
@@ -1500,11 +1612,18 @@ fn populate_list(state: &State) {
             .ellipsize(pango::EllipsizeMode::End)
             .single_line_mode(true)
             .build();
-        if is_running {
-            time_lbl.add_css_class("project-time-running");
-        } else {
-            time_lbl.add_css_class("project-time");
-        }
+        let status_line = StatusLine {
+            project_path: project.path.clone(),
+            label: time_lbl.clone(),
+            fallback_text: last_display,
+            fallback_class: if is_running {
+                "project-time-running"
+            } else {
+                "project-time"
+            },
+        };
+        status_line.show(project_claude_status(&st, &project.path));
+        st.status_lines.borrow_mut().push(status_line);
 
         let info_box = GtkBox::new(Orientation::Vertical, 2);
         info_box.set_hexpand(true);
@@ -2417,6 +2536,31 @@ fn explorer_show_file(
 
 // ── Launch a vertically split terminal pair ────────────────────────────────
 
+/// Claude commands get status hooks when the listener is available; everything
+/// else runs as given.
+fn agent_launch(hooks: &Weak<HookServer>, command: Option<String>) -> terminal::Launch {
+    let Some(program) = command else {
+        return terminal::Launch::Shell;
+    };
+    if !is_claude_command(&program) {
+        return terminal::Launch::Command(program);
+    }
+    let Some(server) = hooks.upgrade() else {
+        log::warn!("[claude-hooks] no listener; launching {program:?} without status hooks");
+        return terminal::Launch::Command(program);
+    };
+    match server.prepare_launch() {
+        Ok(hooks) => terminal::Launch::Claude { program, hooks },
+        Err(e) => {
+            log::error!(
+                "[claude-hooks] could not prepare hooks for {program:?}; launching without \
+                 them: {e} ({e:?})"
+            );
+            terminal::Launch::Command(program)
+        }
+    }
+}
+
 fn launch_terminals(
     project_path: &str,
     working_dir: &str,
@@ -2430,7 +2574,8 @@ fn launch_terminals(
     // a custom preset like "DeepSeek" → `claude-deepseek` shows as "DeepSeek".
     state.borrow().store.set_launch_metadata(project_path, tab_label);
 
-    let agent = terminal::TerminalWidget::new(Some(working_dir), agent_cmd);
+    let launch = agent_launch(&state.borrow().claude_hooks, agent_cmd);
+    let agent = terminal::TerminalWidget::new(Some(working_dir), launch);
     let agent_handle = agent.handle();
     let repopulate = state.borrow().repopulate.clone();
     // Register the agent terminal so `populate_list` can draw a green dot.
@@ -2579,7 +2724,8 @@ fn add_shell_tab(ctx: &ShellTabContext, focus: bool) -> terminal::TerminalWidget
     let id = ctx.next_shell_id.get();
     ctx.next_shell_id.set(id + 1);
 
-    let shell = terminal::TerminalWidget::new(Some(&ctx.working_dir), None);
+    let shell =
+        terminal::TerminalWidget::new(Some(&ctx.working_dir), terminal::Launch::Shell);
     let shell_handle = shell.handle();
     let child_name = shell_child_name(id);
     ctx.shell_stack

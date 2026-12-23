@@ -23,6 +23,9 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
+use sizzle_core::claude_hooks::{HookLaunch, SessionHandle};
+use sizzle_core::claude_status::{AgentStatus, TypedKey};
+
 pub const CELL_W: f64 = 8.0;
 pub const CELL_H: f64 = 17.0;
 const FONT_PT: f64 = 11.0;
@@ -99,6 +102,16 @@ impl EventListener for DirtyFlag {
     }
 }
 
+/// What to run in a new terminal.
+pub enum Launch {
+    /// The user's shell.
+    Shell,
+    /// A program run without arguments.
+    Command(String),
+    /// Claude Code, reporting its status back to Sizzle through hooks.
+    Claude { program: String, hooks: HookLaunch },
+}
+
 #[derive(Clone)]
 pub struct TerminalHandle {
     da: glib::WeakRef<DrawingArea>,
@@ -106,9 +119,15 @@ pub struct TerminalHandle {
     focused: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     child_pid: u32,
+    claude: Option<SessionHandle>,
 }
 
 impl TerminalHandle {
+    /// `None` unless this is a Claude terminal that has reported a status.
+    pub fn claude_status(&self) -> Option<AgentStatus> {
+        self.claude.as_ref().and_then(SessionHandle::status)
+    }
+
     pub fn focus(&self) {
         if let Some(da) = self.da.upgrade() {
             da.grab_focus();
@@ -151,10 +170,11 @@ pub struct TerminalWidget {
     focused: Arc<AtomicBool>,
     timer_stopped: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    claude: Option<SessionHandle>,
 }
 
 impl TerminalWidget {
-    pub fn new(working_dir: Option<&str>, command: Option<String>) -> Self {
+    pub fn new(working_dir: Option<&str>, launch: Launch) -> Self {
         let cols = 80usize;
         let rows = 24usize;
         let scrolling_history = scrollback_lines();
@@ -175,14 +195,24 @@ impl TerminalWidget {
             dirty_flag.clone(),
         )));
 
-        let shell_bin = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-        let cmd = command.unwrap_or(shell_bin);
+        let (cmd, args, env, claude) = match launch {
+            Launch::Shell => (
+                std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into()),
+                Vec::new(),
+                Default::default(),
+                None,
+            ),
+            Launch::Command(program) => (program, Vec::new(), Default::default(), None),
+            Launch::Claude { program, hooks } => {
+                (program, hooks.args, hooks.env, Some(hooks.session))
+            }
+        };
 
         let pty_opts = tty::Options {
-            shell: Some(tty::Shell::new(cmd, vec![])),
+            shell: Some(tty::Shell::new(cmd, args)),
             working_directory: working_dir.map(std::path::PathBuf::from),
             drain_on_exit: false,
-            env: Default::default(),
+            env,
         };
 
         let pty = tty::new(&pty_opts, win_size, 0).expect("PTY failed");
@@ -236,6 +266,7 @@ impl TerminalWidget {
             focused: Arc::new(AtomicBool::new(false)),
             timer_stopped: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
+            claude,
         };
         widget.setup_draw();
         widget.setup_keyboard();
@@ -270,6 +301,7 @@ impl TerminalWidget {
         let term = self.term.clone();
         let adj = self.adjustment.clone();
         let da = self.da.clone();
+        let claude = self.claude.clone();
         let ctrl = EventControllerKey::new();
         ctrl.connect_key_pressed(move |_, kv, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
@@ -357,6 +389,16 @@ impl TerminalWidget {
                 let mode = *t.mode();
                 key_to_bytes(kv, mods, mode)
             };
+            // Only typed keys count: the terminal's own PtyWrite replies and
+            // focus reports don't come through here. Done before sending, so
+            // that hooks triggered by this key are stamped later.
+            if let Some(claude) = &claude {
+                let modified = mods
+                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
+                if let Some(key) = typed_key(kv) {
+                    claude.typed(key, modified);
+                }
+            }
             if !bytes.is_empty() {
                 let _ = sender.send(Msg::Input(bytes.into()));
             }
@@ -649,6 +691,7 @@ impl TerminalWidget {
             focused: self.focused.clone(),
             alive: self.alive.clone(),
             child_pid: self.child_pid,
+            claude: self.claude.clone(),
         }
     }
 
@@ -970,6 +1013,29 @@ fn idx_fb(idx: u8) -> (f64, f64, f64) {
     }
 }
 
+/// What a key press means to a Claude session, if anything. Special keys are
+/// matched by name because `to_unicode` has no character for some of them.
+fn typed_key(kv: gdk::Key) -> Option<TypedKey> {
+    match kv {
+        gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => Some(TypedKey::Enter),
+        gdk::Key::Escape => Some(TypedKey::Escape),
+        gdk::Key::KP_0
+        | gdk::Key::KP_1
+        | gdk::Key::KP_2
+        | gdk::Key::KP_3
+        | gdk::Key::KP_4
+        | gdk::Key::KP_5
+        | gdk::Key::KP_6
+        | gdk::Key::KP_7
+        | gdk::Key::KP_8
+        | gdk::Key::KP_9 => Some(TypedKey::Choice),
+        _ => kv
+            .to_unicode()
+            .filter(|c| matches!(c, '0'..='9' | 'y' | 'Y' | 'n' | 'N'))
+            .map(|_| TypedKey::Choice),
+    }
+}
+
 pub fn key_to_bytes(kv: gdk::Key, mods: gdk::ModifierType, mode: TermMode) -> Vec<u8> {
     let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
     let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -991,7 +1057,7 @@ pub fn key_to_bytes(kv: gdk::Key, mods: gdk::ModifierType, mode: TermMode) -> Ve
     }
 
     match kv {
-        gdk::Key::Return | gdk::Key::KP_Enter => vec![b'\r'],
+        gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => vec![b'\r'],
         gdk::Key::BackSpace => vec![0x7f],
         gdk::Key::Tab => {
             if shift {
@@ -1098,6 +1164,27 @@ fn paste_from_clipboard(sender: EventLoopSender, term: Arc<FairMutex<Term<DirtyF
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn keys_that_matter_to_claude_are_recognised() {
+        let cases = [
+            (gdk::Key::Return, Some(TypedKey::Enter)),
+            (gdk::Key::KP_Enter, Some(TypedKey::Enter)),
+            (gdk::Key::ISO_Enter, Some(TypedKey::Enter)),
+            (gdk::Key::Escape, Some(TypedKey::Escape)),
+            (gdk::Key::_1, Some(TypedKey::Choice)),
+            (gdk::Key::KP_1, Some(TypedKey::Choice)),
+            (gdk::Key::y, Some(TypedKey::Choice)),
+            (gdk::Key::N, Some(TypedKey::Choice)),
+            (gdk::Key::a, None),
+            (gdk::Key::Tab, None),
+            (gdk::Key::Up, None),
+            (gdk::Key::space, None),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(typed_key(key), expected, "{key:?}");
+        }
+    }
 
     #[test]
     fn pty_write_forwards_to_write_fn() {

@@ -11,4 +11,5 @@ chrono = "0.4"
 zip = "2"
 base64 = "0.22"
 log = "0.4"
+rustix = { version = "1", features = ["time"] }
 uuid = { version = "1", features = ["v4"] }
