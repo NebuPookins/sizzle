@@ -75,6 +75,16 @@ cargo build --release -p sizzle-gtk
 
 The binary will be at `target/release/sizzle-gtk`.
 
+## Install As A Desktop App
+
+```bash
+./scripts/install-desktop.sh
+```
+
+This adds a Sizzle launcher and icon under `~/.local/share`. The launcher runs `scripts/launch.sh` from this checkout, which does an incremental release build and then starts the app, so it always launches your current code. If the build fails, it falls back to the last successful build and shows a desktop notification pointing at `target/launch-build.log`.
+
+You only need to re-run the installer if you move the checkout. Remove the launcher with `./scripts/install-desktop.sh --uninstall`.
+
 ## Debugging
 
 ### Memory Leaks

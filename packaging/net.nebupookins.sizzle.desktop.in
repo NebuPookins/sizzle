@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Sizzle
+GenericName=Project Hub
+Comment=Browse many local projects and delegate work to AI coding agents
+Exec=@EXEC@
+Path=@PATH@
+Icon=net.nebupookins.sizzle
+Terminal=false
+Categories=Development;IDE;
+Keywords=projects;agents;claude;codex;terminal;
+StartupNotify=true
+StartupWMClass=net.nebupookins.sizzle
