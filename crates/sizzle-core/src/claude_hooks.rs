@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent_command::AgentCommand;
 use crate::claude_status::{
     hook_subscriptions, parse_hook_input, AgentStatus, ClaudeSession, HookEvent, Timestamp,
     TypedKey,
@@ -44,16 +45,21 @@ struct Message {
 
 /// Whether `command` runs Claude Code: `claude` itself, or a `claude-*`
 /// wrapper, which is assumed to forward its arguments to `claude`.
-///
-/// A command containing whitespace is never matched: Sizzle runs the whole
-/// string as a program name, so it isn't an invocation we can add arguments to.
-pub fn is_claude_command(command: &str) -> bool {
-    Path::new(command)
+pub fn is_claude_command(command: &AgentCommand) -> bool {
+    Path::new(command.program())
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            (name == "claude" || name.starts_with("claude-")) && !name.contains(char::is_whitespace)
-        })
+        .is_some_and(|name| name == "claude" || name.starts_with("claude-"))
+}
+
+/// Whether a Claude `command` passes `--settings` itself. Claude only uses the
+/// last one given, so that replaces ours and no status is reported.
+pub fn has_own_settings(command: &AgentCommand) -> bool {
+    command
+        .args()
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -578,23 +584,38 @@ mod tests {
     }
 
     #[test]
+    fn a_commands_own_settings_are_recognised() {
+        let has_own =
+            |command_line: &str| has_own_settings(&AgentCommand::parse(command_line).unwrap());
+        assert!(has_own("claude --settings work.json"));
+        assert!(has_own("claude --model haiku --settings=work.json"));
+        assert!(!has_own("claude"));
+        assert!(!has_own("claude --setting-sources user"));
+        assert!(!has_own("claude -- --settings"));
+    }
+
+    #[test]
     fn claude_commands_are_recognised() {
+        let is_claude =
+            |command_line: &str| is_claude_command(&AgentCommand::parse(command_line).unwrap());
         for command in [
             "claude",
             "/usr/local/bin/claude",
             "claude-deepseek",
-            "/a b/claude",
+            "'/a b/claude'",
+            "claude --resume",
+            "claude-x --flag",
         ] {
-            assert!(is_claude_command(command), "{command}");
+            assert!(is_claude(command), "{command}");
         }
         for command in [
             "codex",
             "claudette",
-            "claude --resume",
-            "claude-x --flag",
+            "codex --model claude",
+            "env claude",
             "/bin/bash",
         ] {
-            assert!(!is_claude_command(command), "{command}");
+            assert!(!is_claude(command), "{command}");
         }
     }
 }

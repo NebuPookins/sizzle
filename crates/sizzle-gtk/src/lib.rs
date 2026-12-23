@@ -23,9 +23,9 @@ use gtk4::{
     WrapMode,
 };
 
-use sizzle_core::claude_hooks::{is_claude_command, run_hook, HookServer};
+use sizzle_core::claude_hooks::{has_own_settings, is_claude_command, run_hook, HookServer};
 use sizzle_core::claude_status::AgentStatus;
-use sizzle_core::{scan_projects, AgentPreset, MetadataStore, ProjectMeta, ScanSettings, ScannedProject};
+use sizzle_core::{scan_projects, AgentCommand, AgentPreset, MetadataStore, ProjectMeta, ScanSettings, ScannedProject};
 use crate::kanban::KanbanBoardWidget;
 use crate::timer::TimerSlot;
 
@@ -75,7 +75,10 @@ struct ShellTab {
 
 #[derive(Clone)]
 struct ShellTabContext {
+    project_path: String,
     working_dir: String,
+    /// Parent for dialogs.
+    window: gtk4::Window,
     agent: terminal::TerminalHandle,
     agent_terminal: Rc<RefCell<Option<terminal::TerminalWidget>>>,
     shell_stack: Stack,
@@ -493,9 +496,12 @@ fn build_ui(
                     .map(|pw| pw.borrow().notebook.clone());
                 if let Some(nb) = notebook {
                     log::info!("[kanban] Launching terminal: working_dir={}", working_dir);
-                    let (agent, paned) = launch_terminals(
+                    // A failed launch has already been reported to the user.
+                    let Some((agent, paned)) = launch_terminals(
                         &project_path, &working_dir, &tab_label, Some(cmd), &nb, &state,
-                    );
+                    ) else {
+                        return;
+                    };
                     // Register the session with the kanban board and refresh
                     // so the green dot appears on the card.
                     if let Some(kb) = state.borrow().kanban_board.as_ref() {
@@ -2538,29 +2544,68 @@ fn explorer_show_file(
 
 /// Claude commands get status hooks when the listener is available; everything
 /// else runs as given.
-fn agent_launch(hooks: &Weak<HookServer>, command: Option<String>) -> terminal::Launch {
-    let Some(program) = command else {
+fn agent_launch(hooks: &Weak<HookServer>, command: Option<AgentCommand>) -> terminal::Launch {
+    let Some(command) = command else {
         return terminal::Launch::Shell;
     };
-    if !is_claude_command(&program) {
-        return terminal::Launch::Command(program);
+    if !is_claude_command(&command) {
+        return terminal::Launch::Command(command);
     }
+    let program = command.program();
     let Some(server) = hooks.upgrade() else {
         log::warn!("[claude-hooks] no listener; launching {program:?} without status hooks");
-        return terminal::Launch::Command(program);
+        return terminal::Launch::Command(command);
     };
+    if has_own_settings(&command) {
+        log::warn!(
+            "[claude-hooks] {program:?} is given its own --settings, which replaces Sizzle's; \
+             its status won't be shown"
+        );
+    }
     match server.prepare_launch() {
-        Ok(hooks) => terminal::Launch::Claude { program, hooks },
+        Ok(hooks) => terminal::Launch::Claude { command, hooks },
         Err(e) => {
             log::error!(
                 "[claude-hooks] could not prepare hooks for {program:?}; launching without \
                  them: {e} ({e:?})"
             );
-            terminal::Launch::Command(program)
+            terminal::Launch::Command(command)
         }
     }
 }
 
+/// A terminal that could not be started, for the log and for the user.
+struct LaunchFailure<'a> {
+    /// What the user asked to start, e.g. a preset's label.
+    what: &'a str,
+    /// `None` for the user's shell.
+    command: Option<&'a str>,
+    project_path: &'a str,
+    working_dir: &'a str,
+}
+
+impl LaunchFailure<'_> {
+    /// Must not be called while `State` is mutably borrowed.
+    fn report(&self, window: &gtk4::Window, cause: &dyn std::error::Error) {
+        let Self { what, command, project_path, working_dir } = self;
+        let command = command.unwrap_or("(your default shell)");
+        log::error!(
+            "[launch] could not start {what:?}: command={command:?}, \
+             project={project_path:?}, working_dir={working_dir:?}: {cause} ({cause:?})"
+        );
+        gtk4::AlertDialog::builder()
+            .message(format!("Couldn’t start {what}"))
+            .detail(format!(
+                "Command: {command}\nDirectory: {working_dir}\n\n{cause}"
+            ))
+            .modal(true)
+            .build()
+            .show(Some(window));
+    }
+}
+
+/// Open a new terminal tab running `agent_cmd` (the shell if `None`). If it
+/// can't be started, tells the user, records nothing and returns `None`.
 fn launch_terminals(
     project_path: &str,
     working_dir: &str,
@@ -2568,26 +2613,39 @@ fn launch_terminals(
     agent_cmd: Option<String>,
     notebook: &Notebook,
     state: &State,
-) -> (terminal::TerminalWidget, gtk4::Paned) {
+) -> Option<(terminal::TerminalWidget, gtk4::Paned)> {
+    let window = state.borrow().main_window.clone();
+    let failure = LaunchFailure {
+        what: tab_label,
+        command: agent_cmd.as_deref(),
+        project_path,
+        working_dir,
+    };
+    let command = agent_cmd
+        .as_deref()
+        .map(AgentCommand::parse)
+        .transpose()
+        .map_err(|e| failure.report(&window, &e))
+        .ok()?;
+    let launch = agent_launch(&state.borrow().claude_hooks, command);
+    let repopulate = state.borrow().repopulate.clone();
+    let on_exit = {
+        let repopulate = repopulate.clone();
+        move || repopulate.store(true, Ordering::Release)
+    };
+    let agent = terminal::TerminalWidget::new(Some(working_dir), launch, on_exit)
+        .map_err(|e| failure.report(&window, &e))
+        .ok()?;
+
     // Record the launch (last_launched + last_provider) in one write. The
     // provider is the button's label (`tab_label`), never the command line, so
     // a custom preset like "DeepSeek" → `claude-deepseek` shows as "DeepSeek".
     state.borrow().store.set_launch_metadata(project_path, tab_label);
 
-    let launch = agent_launch(&state.borrow().claude_hooks, agent_cmd);
-    let agent = terminal::TerminalWidget::new(Some(working_dir), launch);
     let agent_handle = agent.handle();
-    let repopulate = state.borrow().repopulate.clone();
     // Register the agent terminal so `populate_list` can draw a green dot.
     if let Some(pw) = state.borrow().project_widgets.get(project_path) {
         pw.borrow_mut().terminals.push(agent_handle.clone());
-    }
-
-    {
-        let repopulate = repopulate.clone();
-        agent.set_on_exit(move || {
-            repopulate.store(true, Ordering::Release);
-        });
     }
 
     let shell_stack = Stack::builder()
@@ -2644,7 +2702,9 @@ fn launch_terminals(
         .expect("project_widgets entry must exist to launch terminals");
 
     let ctx = ShellTabContext {
+        project_path: project_path.to_string(),
         working_dir: working_dir.to_string(),
+        window,
         agent: agent_handle.clone(),
         agent_terminal: Rc::new(RefCell::new(Some(agent.clone()))),
         shell_stack,
@@ -2663,7 +2723,7 @@ fn launch_terminals(
         });
     }
 
-    let _shell = add_shell_tab(&ctx, false);
+    add_shell_tab(&ctx, false);
     populate_list(state);
     activate_agent_terminal(&ctx);
 
@@ -2713,19 +2773,38 @@ fn launch_terminals(
         pw.borrow_mut().focus_terminal = Some(agent_handle);
     }
 
-    (agent, vpaned)
+    Some((agent, vpaned))
 }
 
 fn shell_child_name(id: usize) -> String {
     format!("shell-{id}")
 }
 
-fn add_shell_tab(ctx: &ShellTabContext, focus: bool) -> terminal::TerminalWidget {
+/// Add a shell below the agent terminal. If it can't be started, tells the user
+/// and leaves the tab's existing terminals as they are.
+fn add_shell_tab(ctx: &ShellTabContext, focus: bool) {
+    let repopulate = ctx.repopulate.clone();
+    let shell = match terminal::TerminalWidget::new(
+        Some(&ctx.working_dir),
+        terminal::Launch::Shell,
+        move || repopulate.store(true, Ordering::Release),
+    ) {
+        Ok(shell) => shell,
+        Err(e) => {
+            LaunchFailure {
+                what: "a shell",
+                command: None,
+                project_path: &ctx.project_path,
+                working_dir: &ctx.working_dir,
+            }
+            .report(&ctx.window, &e);
+            // With no shells yet, this is what provides the "+" button.
+            refresh_shell_tab_bar(ctx);
+            return;
+        }
+    };
     let id = ctx.next_shell_id.get();
     ctx.next_shell_id.set(id + 1);
-
-    let shell =
-        terminal::TerminalWidget::new(Some(&ctx.working_dir), terminal::Launch::Shell);
     let shell_handle = shell.handle();
     let child_name = shell_child_name(id);
     ctx.shell_stack
@@ -2733,13 +2812,6 @@ fn add_shell_tab(ctx: &ShellTabContext, focus: bool) -> terminal::TerminalWidget
 
     // Register the shell terminal so `populate_list` can draw a green dot.
     ctx.pw.borrow_mut().terminals.push(shell_handle);
-
-    {
-        let repopulate = ctx.repopulate.clone();
-        shell.set_on_exit(move || {
-            repopulate.store(true, Ordering::Release);
-        });
-    }
 
     ctx.shells.borrow_mut().push(ShellTab {
         id,
@@ -2749,7 +2821,6 @@ fn add_shell_tab(ctx: &ShellTabContext, focus: bool) -> terminal::TerminalWidget
 
     wire_shell_terminal(ctx, &shell, id);
     activate_shell_tab(ctx, id, focus);
-    shell
 }
 
 fn wire_shell_terminal(ctx: &ShellTabContext, shell: &terminal::TerminalWidget, shell_id: usize) {
@@ -2922,7 +2993,7 @@ fn shutdown_terminal_tab(ctx: &ShellTabContext) {
     if let Some(agent) = ctx.agent_terminal.borrow_mut().take() {
         agent.shutdown();
     }
-    // Agent set_on_exit already sets repopulate; the explicit signal here
+    // The agent's exit callback already sets repopulate; the explicit signal here
     // covers the case where shutdown() doesn't trigger a ChildExit event.
     ctx.repopulate.store(true, Ordering::Release);
 
@@ -3373,6 +3444,19 @@ fn show_agent_preset_dialog(
         cmd_entry.set_text(cmd);
     }
 
+    // Says why the command can't be saved; hidden again once it's edited.
+    let cmd_error = Label::builder()
+        .halign(gtk4::Align::Start)
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    cmd_error.add_css_class("error");
+    cmd_entry.connect_changed({
+        let cmd_error = cmd_error.clone();
+        move |_| cmd_error.set_visible(false)
+    });
+
     let save_btn = Button::with_label("Save");
     let cancel_btn = Button::with_label("Cancel");
 
@@ -3388,6 +3472,7 @@ fn show_agent_preset_dialog(
     vbox.set_margin_bottom(12);
     vbox.append(&label_entry);
     vbox.append(&cmd_entry);
+    vbox.append(&cmd_error);
     vbox.append(&btn_box);
 
     win.set_child(Some(&vbox));
@@ -3408,6 +3493,13 @@ fn show_agent_preset_dialog(
         let label = label_entry.text().trim().to_string();
         let command = cmd_entry.text().trim().to_string();
         if label.is_empty() || command.is_empty() {
+            return;
+        }
+        if let Err(e) = AgentCommand::parse(&command) {
+            log::warn!("[presets] not saving {label:?}: command={command:?}: {e}");
+            cmd_error.set_text(&format!("Can’t save: {e}."));
+            cmd_error.set_visible(true);
+            cmd_entry.grab_focus();
             return;
         }
 

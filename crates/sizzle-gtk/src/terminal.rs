@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::io;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
 use sizzle_core::claude_hooks::{HookLaunch, SessionHandle};
 use sizzle_core::claude_status::{AgentStatus, TypedKey};
+use sizzle_core::AgentCommand;
 
 pub const CELL_W: f64 = 8.0;
 pub const CELL_H: f64 = 17.0;
@@ -77,6 +79,11 @@ impl DirtyFlag {
         }
     }
 
+    /// `f` is consumed when the child exits, so it runs at most once.
+    fn set_on_exit<F: Fn() + Send + 'static>(&self, f: F) {
+        *self.on_exit.lock().unwrap() = Some(Box::new(f));
+    }
+
     pub fn set_write_fn<F: Fn(Vec<u8>) + Send + 'static>(&self, f: F) {
         *self.write_fn.lock().unwrap() = Some(Box::new(f));
     }
@@ -102,14 +109,31 @@ impl EventListener for DirtyFlag {
     }
 }
 
+fn with_context(error: io::Error, context: &str) -> io::Error {
+    io::Error::new(error.kind(), format!("{context}: {error}"))
+}
+
+fn check_directory(dir: &str) -> io::Result<()> {
+    let context = format!("cannot use working directory {dir:?}");
+    let metadata = std::fs::metadata(dir).map_err(|e| with_context(e, &context))?;
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{context}: not a directory"),
+        ))
+    }
+}
+
 /// What to run in a new terminal.
 pub enum Launch {
     /// The user's shell.
     Shell,
-    /// A program run without arguments.
-    Command(String),
+    /// A program and its arguments.
+    Command(AgentCommand),
     /// Claude Code, reporting its status back to Sizzle through hooks.
-    Claude { program: String, hooks: HookLaunch },
+    Claude { command: AgentCommand, hooks: HookLaunch },
 }
 
 #[derive(Clone)]
@@ -164,7 +188,6 @@ pub struct TerminalWidget {
     dirty: Arc<AtomicBool>,
     cols: Arc<AtomicUsize>,
     rows: Arc<AtomicUsize>,
-    on_exit: Arc<Mutex<Option<Box<dyn Fn() + Send>>>>,
     adjustment: gtk4::Adjustment,
     last_activity: Arc<Mutex<Option<Instant>>>,
     focused: Arc<AtomicBool>,
@@ -174,7 +197,22 @@ pub struct TerminalWidget {
 }
 
 impl TerminalWidget {
-    pub fn new(working_dir: Option<&str>, launch: Launch) -> Self {
+    /// Starts `launch` in `working_dir`. Fails if the directory isn't usable or
+    /// the process can't be started; nothing is left running in that case.
+    ///
+    /// `on_exit` runs once, on the terminal's I/O thread, when the process exits.
+    /// It is required up front because a process can exit before `new` returns.
+    pub fn new(
+        working_dir: Option<&str>,
+        launch: Launch,
+        on_exit: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        // The PTY layer ignores a failed `chdir`, which would silently start
+        // the program in Sizzle's own directory.
+        if let Some(dir) = working_dir {
+            check_directory(dir)?;
+        }
+
         let cols = 80usize;
         let rows = 24usize;
         let scrolling_history = scrollback_lines();
@@ -202,9 +240,14 @@ impl TerminalWidget {
                 Default::default(),
                 None,
             ),
-            Launch::Command(program) => (program, Vec::new(), Default::default(), None),
-            Launch::Claude { program, hooks } => {
-                (program, hooks.args, hooks.env, Some(hooks.session))
+            Launch::Command(command) => {
+                let (program, args) = command.into_parts_with(Vec::new());
+                (program, args, Default::default(), None)
+            }
+            Launch::Claude { command, hooks } => {
+                // Ahead of the user's arguments, which may end in `--` or a prompt.
+                let (program, args) = command.into_parts_with(hooks.args);
+                (program, args, hooks.env, Some(hooks.session))
             }
         };
 
@@ -215,10 +258,11 @@ impl TerminalWidget {
             env,
         };
 
-        let pty = tty::new(&pty_opts, win_size, 0).expect("PTY failed");
+        let pty = tty::new(&pty_opts, win_size, 0)
+            .map_err(|e| with_context(e, "could not start the process"))?;
         let child_pid = pty.child().id();
         let ev_loop = EventLoop::new(term.clone(), dirty_flag.clone(), pty, false, false)
-            .expect("EventLoop failed");
+            .map_err(|e| with_context(e, "could not start the terminal event loop"))?;
         let sender = ev_loop.channel();
         let last_activity = Arc::new(Mutex::new(None::<Instant>));
         let last_activity_clone = last_activity.clone();
@@ -227,6 +271,14 @@ impl TerminalWidget {
             move |bytes| {
                 *last_activity_clone.lock().unwrap() = Some(Instant::now());
                 let _ = sender.send(Msg::Input(bytes.into()));
+            }
+        });
+        let alive = Arc::new(AtomicBool::new(true));
+        dirty_flag.set_on_exit({
+            let alive = alive.clone();
+            move || {
+                alive.store(false, Ordering::Release);
+                on_exit();
             }
         });
         ev_loop.spawn();
@@ -260,12 +312,11 @@ impl TerminalWidget {
             dirty,
             cols: cols_a,
             rows: rows_a,
-            on_exit: dirty_flag.on_exit.clone(),
             adjustment,
             last_activity,
             focused: Arc::new(AtomicBool::new(false)),
             timer_stopped: Arc::new(AtomicBool::new(false)),
-            alive: Arc::new(AtomicBool::new(true)),
+            alive,
             claude,
         };
         widget.setup_draw();
@@ -277,7 +328,7 @@ impl TerminalWidget {
         widget.setup_scroll();
         widget.setup_redraw_timer();
         widget.setup_resize();
-        widget
+        Ok(widget)
     }
 
     fn setup_draw(&self) {
@@ -699,19 +750,6 @@ impl TerminalWidget {
         self.timer_stopped.store(true, Ordering::Release);
         self.alive.store(false, Ordering::Release);
         let _ = self.sender.send(Msg::Shutdown);
-    }
-
-    /// Register a callback that fires (on the alacritty event-loop thread)
-    /// when the child process exits.  Wraps the callback so the terminal is
-    /// marked dead before the caller's callback runs, and the callback is
-    /// consumed (`.take()`) so it fires at most once — preventing duplicate
-    /// exit reports regardless of how many paths trigger it.
-    pub fn set_on_exit<F: Fn() + Send + 'static>(&self, cb: F) {
-        let alive = self.alive.clone();
-        *self.on_exit.lock().unwrap() = Some(Box::new(move || {
-            alive.store(false, Ordering::Release);
-            cb();
-        }));
     }
 
     /// Returns `true` while the child process is (presumably) still running.

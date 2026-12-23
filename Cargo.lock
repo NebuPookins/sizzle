@@ -1743,6 +1743,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "shell-words",
  "uuid",
  "zip",
 ]
