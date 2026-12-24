@@ -1,5 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,8 +11,9 @@ use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
-    DrawingArea, EventControllerFocus, EventControllerKey, EventControllerScroll,
-    EventControllerScrollFlags, GestureClick, GestureDrag, Popover, Scrollbar,
+    DrawingArea, EventControllerFocus, EventControllerKey, EventControllerMotion,
+    EventControllerScroll, EventControllerScrollFlags, GestureClick, GestureDrag, Popover,
+    Scrollbar,
 };
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -383,33 +385,11 @@ impl TerminalWidget {
                 };
                 match kv {
                     gdk::Key::Page_Up if page_lines > 0 => {
-                        term.lock().selection = None;
-                        term.lock().scroll_display(Scroll::Delta(page_lines));
-                        let (doff, history) = {
-                            let locked = term.lock();
-                            let g = locked.grid();
-                            (
-                                g.display_offset(),
-                                g.total_lines().saturating_sub(g.screen_lines()) as f64,
-                            )
-                        };
-                        adj.set_value((history - doff as f64).max(0.0));
-                        da.queue_draw();
+                        scroll_history(&term, &adj, &da, page_lines);
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::Page_Down if page_lines > 0 => {
-                        term.lock().selection = None;
-                        term.lock().scroll_display(Scroll::Delta(-page_lines));
-                        let (doff, history) = {
-                            let locked = term.lock();
-                            let g = locked.grid();
-                            (
-                                g.display_offset(),
-                                g.total_lines().saturating_sub(g.screen_lines()) as f64,
-                            )
-                        };
-                        adj.set_value((history - doff as f64).max(0.0));
-                        da.queue_draw();
+                        scroll_history(&term, &adj, &da, -page_lines);
                         return glib::Propagation::Stop;
                     }
                     _ => {}
@@ -616,31 +596,62 @@ impl TerminalWidget {
         let term = self.term.clone();
         let adj = self.adjustment.clone();
 
+        // Scroll events carry no coordinates, so remember where the pointer is.
+        let pointer = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+        let motion_ctrl = EventControllerMotion::new();
+        let track = {
+            let pointer = pointer.clone();
+            move |_: &EventControllerMotion, x: f64, y: f64| pointer.set((x, y))
+        };
+        motion_ctrl.connect_enter(track.clone());
+        motion_ctrl.connect_motion(track);
+        self.da.add_controller(motion_ctrl);
+
         // Mouse wheel / touchpad scroll
         let scroll_ctrl = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
         let t = term.clone();
         let a = adj.clone();
         let da = self.da.clone();
-        scroll_ctrl.connect_scroll(move |_ctrl, _dx, dy| {
-            let delta = -(dy.round() as i32);
-            if delta != 0 {
-                // Clear selection on scroll
-                t.lock().selection = None;
-                t.lock().scroll_display(Scroll::Delta(delta));
-                let (doff, history) = {
-                    let locked = t.lock();
-                    let g = locked.grid();
-                    (
-                        g.display_offset(),
-                        g.total_lines().saturating_sub(g.screen_lines()) as f64,
-                    )
-                };
-                // gtk_value = history - display_offset, so
-                //   at bottom (doff=0): gtk = history
-                //   at top   (doff=hist): gtk = 0
-                let gtk_value = (history - doff as f64).max(0.0);
-                a.set_value(gtk_value);
-                da.queue_draw();
+        let sender = self.sender.clone();
+        let cols = self.cols.clone();
+        let rows = self.rows.clone();
+        let child_pid = self.child_pid;
+        let remainder = Cell::new(0.0_f64);
+        scroll_ctrl.connect_scroll(move |ctrl, _dx, dy| {
+            let (steps, rest) = wheel_steps(remainder.get(), dy, ctrl.unit());
+            remainder.set(rest);
+            let Some(steps) = steps else {
+                return glib::Propagation::Stop;
+            };
+            let (x, y) = pointer.get();
+            let pos = grid_pos(
+                x,
+                y,
+                cols.load(Ordering::Relaxed),
+                rows.load(Ordering::Relaxed),
+            );
+            let (mode, display_offset) = {
+                let locked = t.lock();
+                (*locked.mode(), locked.grid().display_offset())
+            };
+            match wheel_action(steps, pos, ctrl.current_event_state(), mode, display_offset) {
+                WheelAction::ScrollHistory => {
+                    scroll_history(&t, &a, &da, steps.history_delta());
+                }
+                WheelAction::Send(bytes) => {
+                    if t.lock().selection.take().is_some() {
+                        da.queue_draw();
+                    }
+                    // Not `claude.typed`: the wheel doesn't answer a prompt.
+                    let len = bytes.len();
+                    if let Err(e) = sender.send(Msg::Input(bytes.into())) {
+                        log::warn!(
+                            "could not send {len} bytes of mouse wheel input to \
+                             terminal process {child_pid} ({steps:?}, {pos:?}, {mode:?}): {e}"
+                        );
+                    }
+                }
+                WheelAction::Swallow => {}
             }
             glib::Propagation::Stop
         });
@@ -1166,6 +1177,171 @@ pub fn key_to_bytes(kv: gdk::Key, mods: gdk::ModifierType, mode: TermMode) -> Ve
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WheelDirection {
+    Up,
+    Down,
+}
+
+/// At least one whole step of the mouse wheel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WheelSteps {
+    direction: WheelDirection,
+    count: NonZeroU32,
+}
+
+impl WheelSteps {
+    /// Lines to scroll the history by; positive goes back in time.
+    fn history_delta(self) -> i32 {
+        let lines = i32::try_from(self.count.get()).unwrap_or(i32::MAX);
+        match self.direction {
+            WheelDirection::Up => lines,
+            WheelDirection::Down => -lines,
+        }
+    }
+}
+
+/// A 0-based cell of the visible screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GridPos {
+    col: usize,
+    row: usize,
+}
+
+/// The cell under a point of the drawing area, kept within a `cols` x `rows` screen.
+fn grid_pos(x: f64, y: f64, cols: usize, rows: usize) -> GridPos {
+    GridPos {
+        col: ((x.max(0.0) / CELL_W) as usize).min(cols.saturating_sub(1)),
+        row: ((y.max(0.0) / CELL_H) as usize).min(rows.saturating_sub(1)),
+    }
+}
+
+/// Adds a scroll movement (positive `dy` is down) to the fraction of a step left
+/// over from earlier ones, returning the whole steps and the new left-over.
+/// Changing direction discards the left-over.
+fn wheel_steps(remainder: f64, dy: f64, unit: gdk::ScrollUnit) -> (Option<WheelSteps>, f64) {
+    let moved = if unit == gdk::ScrollUnit::Surface {
+        dy / CELL_H
+    } else {
+        dy
+    };
+    let carried = if remainder * moved < 0.0 { 0.0 } else { remainder };
+    let total = carried + moved;
+    // Fractions of a notch such as 1/6 can add up to just under a whole step.
+    let nearest = total.round();
+    let whole = if (total - nearest).abs() < 1e-6 {
+        nearest
+    } else {
+        total.trunc()
+    };
+    let direction = if whole < 0.0 {
+        WheelDirection::Up
+    } else {
+        WheelDirection::Down
+    };
+    let steps = NonZeroU32::new(whole.abs() as u32).map(|count| WheelSteps { direction, count });
+    (steps, total - whole)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WheelAction {
+    /// Scroll the terminal's own history.
+    ScrollHistory,
+    /// Give the program these bytes.
+    Send(Vec<u8>),
+    /// Do nothing: the program wants the wheel, but the position can't be reported.
+    Swallow,
+}
+
+fn wheel_action(
+    steps: WheelSteps,
+    pos: GridPos,
+    mods: gdk::ModifierType,
+    mode: TermMode,
+    display_offset: usize,
+) -> WheelAction {
+    // Shift is the conventional way to bypass the program. While scrolled back,
+    // the program's screen isn't what the pointer is over, and the wheel has to
+    // be able to return to it.
+    if mods.contains(gdk::ModifierType::SHIFT_MASK) || display_offset > 0 {
+        return WheelAction::ScrollHistory;
+    }
+    let repeat = |bytes: Vec<u8>| WheelAction::Send(bytes.repeat(steps.count.get() as usize));
+
+    if mode.intersects(TermMode::MOUSE_MODE) {
+        wheel_report(steps.direction, pos, mods, mode).map_or(WheelAction::Swallow, repeat)
+    } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+        let key = match steps.direction {
+            WheelDirection::Up => gdk::Key::Up,
+            WheelDirection::Down => gdk::Key::Down,
+        };
+        repeat(key_to_bytes(key, gdk::ModifierType::empty(), mode))
+    } else {
+        WheelAction::ScrollHistory
+    }
+}
+
+/// The mouse report for one wheel step, or `None` if the position is too far
+/// out for the encoding the program asked for.
+fn wheel_report(
+    direction: WheelDirection,
+    pos: GridPos,
+    mods: gdk::ModifierType,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    let base: u8 = match direction {
+        WheelDirection::Up => 64,
+        WheelDirection::Down => 65,
+    };
+    let alt = if mods.contains(gdk::ModifierType::ALT_MASK) { 8 } else { 0 };
+    let ctrl = if mods.contains(gdk::ModifierType::CONTROL_MASK) { 16 } else { 0 };
+    let button = base + alt + ctrl;
+    let (col, row) = (pos.col + 1, pos.row + 1);
+
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return Some(format!("\x1b[<{button};{col};{row}M").into_bytes());
+    }
+
+    // Legacy reports offset every value by 32.
+    let encode = |coordinate: usize| -> Option<Vec<u8>> {
+        let value = u32::try_from(coordinate).ok()?.checked_add(32)?;
+        if mode.contains(TermMode::UTF8_MOUSE) {
+            // Limited to what fits in two bytes of UTF-8.
+            let c = char::from_u32(value).filter(|c| c.len_utf8() <= 2)?;
+            Some(c.to_string().into_bytes())
+        } else {
+            u8::try_from(value).ok().map(|byte| vec![byte])
+        }
+    };
+    Some([vec![0x1b, b'[', b'M', 32 + button], encode(col)?, encode(row)?].concat())
+}
+
+/// Scrolls the terminal's own history by `delta` lines (positive goes back in
+/// time), clearing the selection and moving the scrollbar to match.
+fn scroll_history(
+    term: &FairMutex<Term<DirtyFlag>>,
+    adj: &gtk4::Adjustment,
+    da: &DrawingArea,
+    delta: i32,
+) {
+    // Unlock before touching the adjustment: its value-changed handler locks too.
+    let (doff, history) = {
+        let mut t = term.lock();
+        t.selection = None;
+        t.scroll_display(Scroll::Delta(delta));
+        let g = t.grid();
+        (
+            g.display_offset(),
+            g.total_lines().saturating_sub(g.screen_lines()) as f64,
+        )
+    };
+    // gtk_value = history - display_offset, so
+    //   at bottom (doff=0): gtk = history
+    //   at top   (doff=hist): gtk = 0
+    adj.set_value((history - doff as f64).max(0.0));
+    da.queue_draw();
+}
+
 fn copy_selection(term: Arc<FairMutex<Term<DirtyFlag>>>) {
     let text = term.lock().selection_to_string();
     if let Some(text) = text {
@@ -1260,6 +1436,140 @@ mod tests {
         flag.dirty.store(false, Ordering::Release);
         flag.send_event(Event::PtyWrite("test".to_string()));
         assert!(flag.dirty.load(Ordering::Acquire));
+    }
+
+    fn steps(direction: WheelDirection, count: u32) -> WheelSteps {
+        WheelSteps {
+            direction,
+            count: NonZeroU32::new(count).unwrap(),
+        }
+    }
+
+    fn send(bytes: &[u8]) -> WheelAction {
+        WheelAction::Send(bytes.to_vec())
+    }
+
+    #[test]
+    fn wheel_goes_to_the_program_or_the_history() {
+        use gdk::ModifierType as Mods;
+        use WheelDirection::{Down, Up};
+
+        let none = Mods::empty();
+        let click = TermMode::MOUSE_REPORT_CLICK;
+        let sgr = click | TermMode::SGR_MOUSE;
+        let utf8 = click | TermMode::UTF8_MOUSE;
+        let alt_screen = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
+        let at = |col, row| GridPos { col, row };
+
+        let cases = [
+            (Up, 1, at(0, 0), none, sgr, send(b"\x1b[<64;1;1M")),
+            (Down, 1, at(4, 9), none, sgr, send(b"\x1b[<65;5;10M")),
+            (Up, 3, at(1, 2), none, sgr, send(b"\x1b[<64;2;3M\x1b[<64;2;3M\x1b[<64;2;3M")),
+            (Up, 1, at(0, 0), Mods::ALT_MASK, sgr, send(b"\x1b[<72;1;1M")),
+            (Up, 1, at(0, 0), Mods::CONTROL_MASK, sgr, send(b"\x1b[<80;1;1M")),
+            (Down, 1, at(0, 0), Mods::ALT_MASK | Mods::CONTROL_MASK, sgr, send(b"\x1b[<89;1;1M")),
+            (Up, 1, at(299, 0), none, sgr, send(b"\x1b[<64;300;1M")),
+            // Each tracking flag turns reporting on, even on the alternate screen.
+            (Up, 1, at(0, 0), none, click, send(b"\x1b[M`!!")),
+            (Up, 1, at(0, 0), none, TermMode::MOUSE_DRAG, send(b"\x1b[M`!!")),
+            (Up, 1, at(0, 0), none, TermMode::MOUSE_MOTION, send(b"\x1b[M`!!")),
+            (Up, 1, at(0, 0), none, click | alt_screen, send(b"\x1b[M`!!")),
+            (Down, 2, at(1, 2), none, click, send(b"\x1b[Ma\"#\x1b[Ma\"#")),
+            (Up, 1, at(222, 222), none, click, send(b"\x1b[M`\xff\xff")),
+            (Up, 1, at(223, 0), none, click, WheelAction::Swallow),
+            (Up, 2, at(0, 223), none, click, WheelAction::Swallow),
+            (Up, 1, at(94, 95), none, utf8, send(b"\x1b[M`\x7f\xc2\x80")),
+            (Up, 1, at(2014, 0), none, utf8, send(b"\x1b[M`\xdf\xbf!")),
+            (Up, 1, at(2015, 0), none, utf8, WheelAction::Swallow),
+            (Up, 1, at(0, 2015), none, utf8, WheelAction::Swallow),
+            (Up, 1, at(0, 0), none, alt_screen, send(b"\x1b[A")),
+            (Down, 2, at(0, 0), none, alt_screen, send(b"\x1b[B\x1b[B")),
+            (Up, 1, at(0, 0), none, alt_screen | TermMode::APP_CURSOR, send(b"\x1bOA")),
+            (Down, 1, at(0, 0), none, alt_screen | TermMode::APP_CURSOR, send(b"\x1bOB")),
+            (Up, 1, at(0, 0), Mods::CONTROL_MASK, alt_screen, send(b"\x1b[A")),
+            (Up, 1, at(0, 0), Mods::SHIFT_MASK, sgr, WheelAction::ScrollHistory),
+            (Up, 1, at(0, 0), Mods::SHIFT_MASK, alt_screen, WheelAction::ScrollHistory),
+            (Up, 1, at(0, 0), none, TermMode::default(), WheelAction::ScrollHistory),
+            (Up, 1, at(0, 0), none, TermMode::ALT_SCREEN, WheelAction::ScrollHistory),
+            (Up, 1, at(0, 0), none, TermMode::SGR_MOUSE, WheelAction::ScrollHistory),
+        ];
+        for (direction, count, pos, mods, mode, expected) in cases {
+            assert_eq!(
+                wheel_action(steps(direction, count), pos, mods, mode, 0),
+                expected,
+                "{direction:?} x{count} at {pos:?}, {mods:?}, {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wheel_moves_the_history_while_scrolled_back() {
+        let mode = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        for direction in [WheelDirection::Up, WheelDirection::Down] {
+            assert_eq!(
+                wheel_action(
+                    steps(direction, 1),
+                    GridPos { col: 0, row: 0 },
+                    gdk::ModifierType::empty(),
+                    mode,
+                    1,
+                ),
+                WheelAction::ScrollHistory,
+                "{direction:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_notch_split_into_equal_parts_is_one_step() {
+        for parts in 1..=120_u32 {
+            for (sign, direction) in [(1.0, WheelDirection::Down), (-1.0, WheelDirection::Up)] {
+                let dy = sign / f64::from(parts);
+                // Several notches, so that rounding errors get a chance to build up.
+                let (total, _) = (0..parts * 10).fold((0, 0.0), |(total, remainder), i| {
+                    let (moved, rest) = wheel_steps(remainder, dy, gdk::ScrollUnit::Wheel);
+                    let expected = ((i + 1) % parts == 0).then(|| steps(direction, 1));
+                    assert_eq!(moved, expected, "event {i} of 1/{parts}, {direction:?}");
+                    (total + moved.map_or(0, |s| s.count.get()), rest)
+                });
+                assert_eq!(total, 10, "1/{parts}, {direction:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fractions_of_a_wheel_step_add_up() {
+        use gdk::ScrollUnit::{Surface, Wheel};
+        use WheelDirection::{Down, Up};
+
+        // Each case is a series of movements and the steps each one produces.
+        let cases: [(gdk::ScrollUnit, &[(f64, Option<WheelSteps>)]); 5] = [
+            (Wheel, &[(1.0, Some(steps(Down, 1))), (-2.0, Some(steps(Up, 2)))]),
+            (
+                Wheel,
+                &[
+                    (0.25, None),
+                    (0.25, None),
+                    (0.25, None),
+                    (0.25, Some(steps(Down, 1))),
+                    (0.25, None),
+                ],
+            ),
+            (Wheel, &[(-1.5, Some(steps(Up, 1))), (0.0, None), (-0.5, Some(steps(Up, 1)))]),
+            // Reversing drops what was left over.
+            (Wheel, &[(0.75, None), (-0.5, None), (-0.5, Some(steps(Up, 1)))]),
+            (
+                Surface,
+                &[(CELL_H / 2.0, None), (CELL_H / 2.0, Some(steps(Down, 1)))],
+            ),
+        ];
+        for (unit, movements) in cases {
+            movements.iter().fold(0.0, |remainder, &(dy, expected)| {
+                let (actual, rest) = wheel_steps(remainder, dy, unit);
+                assert_eq!(actual, expected, "{dy} in {movements:?}");
+                rest
+            });
+        }
     }
 
     #[test]
