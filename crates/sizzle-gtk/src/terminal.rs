@@ -25,7 +25,7 @@ use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
 use sizzle_core::claude_hooks::{HookLaunch, SessionHandle};
-use sizzle_core::claude_status::{AgentStatus, TypedKey};
+use sizzle_core::claude_status::TypedKey;
 use sizzle_core::AgentCommand;
 
 pub const CELL_W: f64 = 8.0;
@@ -147,9 +147,14 @@ pub struct TerminalHandle {
 }
 
 impl TerminalHandle {
-    /// `None` unless this is a Claude terminal that has reported a status.
-    pub fn claude_status(&self) -> Option<AgentStatus> {
-        self.claude.as_ref().and_then(SessionHandle::status)
+    /// `None` unless this is a Claude terminal with status hooks.
+    pub fn claude(&self) -> Option<&SessionHandle> {
+        self.claude.as_ref()
+    }
+
+    /// The widget that draws the terminal, while it exists.
+    pub fn widget(&self) -> Option<gtk4::Widget> {
+        self.da.upgrade().map(|da| da.upcast())
     }
 
     pub fn focus(&self) {

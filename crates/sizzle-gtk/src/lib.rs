@@ -1,6 +1,7 @@
 pub mod markdown;
 pub mod terminal;
 pub mod kanban;
+mod alerts;
 pub(crate) mod timer;
 mod project_list;
 
@@ -23,8 +24,10 @@ use gtk4::{
     WrapMode,
 };
 
-use sizzle_core::claude_hooks::{has_own_settings, is_claude_command, run_hook, HookServer};
-use sizzle_core::claude_status::AgentStatus;
+use sizzle_core::claude_hooks::{
+    has_own_settings, is_claude_command, run_hook, HookServer, SessionHandle,
+};
+use sizzle_core::claude_status::{AgentStatus, Waiting};
 use sizzle_core::{scan_projects, AgentCommand, AgentPreset, MetadataStore, ProjectMeta, ScanSettings, ScannedProject};
 use crate::kanban::KanbanBoardWidget;
 use crate::timer::TimerSlot;
@@ -64,6 +67,17 @@ struct ProjectWidgets {
     /// Maps each notebook page (child widget) to per-tab metadata: git
     /// worktree path and optional MarkdownView for file-change detection.
     tab_meta: HashMap<gtk4::glib::Object, TabPageMeta>,
+}
+
+impl ProjectWidgets {
+    /// The sessions of the Claude terminals that are still running, including
+    /// those launched from the kanban board.
+    fn live_claude_sessions(&self) -> impl Iterator<Item = &SessionHandle> {
+        self.terminals
+            .iter()
+            .filter(|terminal| terminal.is_alive())
+            .filter_map(|terminal| terminal.claude())
+    }
 }
 
 #[derive(Clone)]
@@ -162,12 +176,12 @@ impl StatusLine {
         let (text, class) = match status {
             None => (self.fallback_text.as_str(), self.fallback_class),
             Some(AgentStatus::Working) => ("Claude · working", "project-time-running"),
-            Some(AgentStatus::YourTurn) => ("● Claude · your turn", "project-time-waiting"),
-            Some(AgentStatus::NeedsAnswer) => ("● Claude · needs answer", "project-time-waiting"),
-            Some(AgentStatus::NeedsApproval) => {
+            Some(AgentStatus::Waiting(Waiting::YourTurn)) => ("● Claude · your turn", "project-time-waiting"),
+            Some(AgentStatus::Waiting(Waiting::NeedsAnswer)) => ("● Claude · needs answer", "project-time-waiting"),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval)) => {
                 ("● Claude · needs approval", "project-time-waiting")
             }
-            Some(AgentStatus::ApiError) => ("⚠ Claude · API error", "project-time-error"),
+            Some(AgentStatus::Waiting(Waiting::ApiError)) => ("⚠ Claude · API error", "project-time-error"),
         };
         if self.label.text() != text {
             self.label.set_text(text);
@@ -176,14 +190,21 @@ impl StatusLine {
     }
 }
 
+/// The project's name, or its directory's if it is no longer in the list.
+fn project_name<'a>(st: &'a AppState, path: &'a str) -> &'a str {
+    st.project_list
+        .find(path)
+        .map(|project| project.name.as_str())
+        .or_else(|| std::path::Path::new(path).file_name()?.to_str())
+        .unwrap_or(path)
+}
+
 /// The most urgent status among the project's live Claude terminals.
 fn project_claude_status(st: &AppState, project_path: &str) -> Option<AgentStatus> {
     st.project_widgets.get(project_path).and_then(|pw| {
         pw.borrow()
-            .terminals
-            .iter()
-            .filter(|t| t.is_alive())
-            .filter_map(|t| t.claude_status())
+            .live_claude_sessions()
+            .filter_map(SessionHandle::status)
             .max()
     })
 }
@@ -521,27 +542,13 @@ fn build_ui(
         move |project_path, card_id| {
             log::info!("[kanban] Focus session: project_path={}, card_id={}", project_path, card_id);
             if project_path.is_empty() { return; }
-            select_project(&state, &project_path);
-            state.borrow().store.set_last_launched(&project_path);
-            // Extract notebook and terminal outside the borrow scope, because
-            // calling set_current_page / focus() triggers focus-enter signals
-            // that also borrow state (via activate_agent_terminal), causing
-            // RefCell::borrow_mut to panic.
-            let Some((notebook, page_num, terminal)) = ({
-                let st = state.borrow();
-                st.kanban_board.as_ref().and_then(|kb| {
-                    kb.get_active_session_info(&card_id).and_then(|(_pp, paned, terminal)| {
-                        let pw = st.project_widgets.get(&_pp)?;
-                        let pw = pw.borrow();
-                        pw.notebook.page_num(&paned)
-                            .map(|pn| (pw.notebook.clone(), pn, terminal.clone()))
-                    })
-                })
-            }) else {
-                return;
-            };
-            notebook.set_current_page(Some(page_num));
-            terminal.focus();
+            open_terminal(&state, &project_path, |st| {
+                let (path, paned, terminal) =
+                    st.kanban_board.as_ref()?.get_active_session_info(&card_id)?;
+                let pw = st.project_widgets.get(&path)?.borrow();
+                let page = pw.notebook.page_num(&paned)?;
+                Some((pw.notebook.clone(), page, terminal.handle()))
+            });
         }
     });
 
@@ -599,12 +606,25 @@ fn build_ui(
         });
     }
 
+    alerts::register_open_action(app, &state);
+
     // Claude status changes are applied to the existing rows, more often than
     // the 2-second tick so that a waiting session shows up promptly.
     {
         let state = state.clone();
+        let app = app.clone();
+        let notifications = alerts::Notifications::default();
+        app.connect_shutdown({
+            let notifications = notifications.clone();
+            move |app| notifications.withdraw_all(app)
+        });
         glib::timeout_add_local(Duration::from_millis(250), move || {
-            refresh_claude_status(&state.borrow());
+            let changed = refresh_claude_status(&state.borrow());
+            // A terminal that closes doesn't count as a change, so keep
+            // checking while there is a notification to withdraw.
+            if changed || !notifications.is_empty() {
+                alerts::deliver(&app, &state, &notifications);
+            }
             glib::ControlFlow::Continue
         });
     }
@@ -1404,13 +1424,25 @@ fn apply_search_filter(st: &AppState) {
     }
 }
 
-fn refresh_claude_status(st: &AppState) {
-    if !st.claude_status_changed.swap(false, Ordering::Acquire) {
-        return;
+/// Highlight the row of the page that is open, or none if it has no row. Each
+/// row's widget name is the name of the page it opens.
+fn highlight_open_row(st: &AppState) {
+    let open_page = st.project_stack.visible_child_name();
+    let row = (0..)
+        .map_while(|index| st.list_box.row_at_index(index))
+        .find(|row| Some(row.widget_name()) == open_page);
+    st.list_box.select_row(row.as_ref());
+}
+
+/// Returns whether any session's status had changed.
+fn refresh_claude_status(st: &AppState) -> bool {
+    let changed = st.claude_status_changed.swap(false, Ordering::Acquire);
+    if changed {
+        for line in st.status_lines.borrow().iter() {
+            line.show(project_claude_status(st, &line.project_path));
+        }
     }
-    for line in st.status_lines.borrow().iter() {
-        line.show(project_claude_status(st, &line.project_path));
-    }
+    changed
 }
 
 fn populate_list(state: &State) {
@@ -1808,6 +1840,7 @@ fn populate_list(state: &State) {
     if !st.search_query.is_empty() {
         apply_search_filter(&st);
     }
+    highlight_open_row(&st);
     // st (the immutable borrow) is still alive at this point but no longer used.
     // Drop it so we can re-borrow state for the kanban update.
     drop(st);
@@ -1820,16 +1853,36 @@ fn populate_list(state: &State) {
 
 // ── Switch to a project ────────────────────────────────────────────────────
 
+/// Open a project and switch to the terminal that `locate` finds, given as its
+/// notebook, page and handle. Returns whether it found one.
+fn open_terminal(
+    state: &State,
+    project_path: &str,
+    locate: impl FnOnce(&AppState) -> Option<(Notebook, u32, terminal::TerminalHandle)>,
+) -> bool {
+    select_project(state, project_path);
+    state.borrow().store.set_last_launched(project_path);
+    // Bound first so that the borrow has ended: switching pages and focusing
+    // emit focus-enter signals whose handlers also borrow state (via
+    // `activate_agent_terminal`).
+    let target = locate(&state.borrow());
+    match target {
+        Some((notebook, page, terminal)) => {
+            notebook.set_current_page(Some(page));
+            terminal.focus();
+            true
+        }
+        None => false,
+    }
+}
+
 /// Open a project's view (build it if needed), switch to it, and restore focus.
 /// Launch metadata is recorded by the caller: `set_last_launched` for a plain
 /// open, `launch_terminals` (via `set_launch_metadata`) for an agent launch.
 fn select_project(state: &State, path: &str) {
     let path = path.to_string();
 
-    let found = {
-        let st = state.borrow();
-        st.project_list.projects().iter().any(|p| p.path == path)
-    };
+    let found = state.borrow().project_list.find(&path).is_some();
     if !found {
         return;
     }
@@ -2136,6 +2189,7 @@ fn select_project(state: &State, path: &str) {
     let terminal = {
         let st = state.borrow();
         st.project_stack.set_visible_child_name(&path);
+        highlight_open_row(&st);
         if let Some(pw) = st.project_widgets.get(&path) {
             let pw = pw.borrow();
             update_git_status_for_current_tab(&pw, &path);
@@ -3714,19 +3768,7 @@ fn read_project_mem_breakdowns(state: &AppState) -> Option<Vec<ProjectMemBreakdo
         .project_widgets
         .iter()
         .map(|(path, pw)| {
-            let name = state
-                .project_list
-                .projects()
-                .iter()
-                .find(|project| project.path == *path)
-                .map(|project| project.name.clone())
-                .unwrap_or_else(|| {
-                    std::path::Path::new(path)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(path)
-                        .to_string()
-                });
+            let name = project_name(state, path).to_string();
             let pids = pw
                 .borrow()
                 .terminals

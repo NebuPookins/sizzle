@@ -67,6 +67,10 @@ pub struct ProjectList {
 }
 
 impl ProjectList {
+    pub fn find(&self, path: &str) -> Option<&ScannedProject> {
+        self.projects.iter().find(|project| project.path == path)
+    }
+
     pub fn new(projects: Vec<ScannedProject>) -> Self {
         let search_cache = build_search_cache(&projects);
         Self { projects, search_cache }

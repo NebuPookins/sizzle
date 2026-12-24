@@ -6,3 +6,7 @@
 - **AT-SPI sees the whole desktop,** including the user's own Sizzle. Always filter by the test process's PID.
 - **"Running" status:** each agent tab also opens a shell, which keeps the project marked as running. To test an agent exiting, set `SHELL=/bin/true`.
 - **Stop:** `setsid` can fork, so `$!` may not be `cage`'s PID. Find it with `pgrep -f` on the session script's path.
+- **Claude alerts and hooks:** put a fake `claude` first on `PATH`. It should read the `--settings` file and run its `hook` command with event JSON on stdin. Add a stub `canberra-gtk-play` that logs its arguments.
+- **Notifications:** run everything under `dbus-run-session`, using a config with no service directories, so the real notification daemon can't be started. Own `org.freedesktop.Notifications` with a small Python `Gio` script that logs `Notify` and `CloseNotification`. It can emit `ActionInvoked` to simulate a click.
+- **Focus:** to make Sizzle lose focus, open a second GTK window in the same `cage`, and close it to give focus back.
+- **Alert changes need this test, not just unit tests:** the UI only collects alerts when the shared `changed` flag is set, so a correct rule can still make no sound.

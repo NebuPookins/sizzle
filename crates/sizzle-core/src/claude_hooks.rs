@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_command::AgentCommand;
 use crate::claude_status::{
-    hook_subscriptions, parse_hook_input, AgentStatus, ClaudeSession, HookEvent, Timestamp,
-    TypedKey,
+    hook_subscriptions, parse_hook_input, AgentStatus, HookEvent, MonitoredSession, Timestamp,
+    TypedKey, Waiting,
 };
 
 const ENV_SOCKET: &str = "SIZZLE_SOCKET";
@@ -71,7 +71,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct SessionState {
     terminal_id: u64,
-    session: Mutex<ClaudeSession>,
+    session: Mutex<MonitoredSession>,
     /// Shared by all of a server's sessions.
     changed: Arc<AtomicBool>,
 }
@@ -82,6 +82,20 @@ struct SessionState {
 pub struct SessionHandle(Arc<SessionState>);
 
 impl SessionHandle {
+    /// Tells apart the terminals of one [`HookServer`].
+    pub fn terminal_id(&self) -> u64 {
+        self.0.terminal_id
+    }
+
+    /// What the session has become blocked on since this was last called, if it
+    /// still is. See [`MonitoredSession`].
+    pub fn take_alert(&self) -> Option<Waiting> {
+        let mut session = lock(&self.0.session);
+        let (rest, alert) = std::mem::take(&mut *session).take_alert();
+        *session = rest;
+        alert
+    }
+
     pub fn status(&self) -> Option<AgentStatus> {
         lock(&self.0.session).status()
     }
@@ -95,7 +109,7 @@ impl SessionHandle {
         }
     }
 
-    fn update(&self, cause: &str, transition: impl FnOnce(ClaudeSession) -> ClaudeSession) {
+    fn update(&self, cause: &str, transition: impl FnOnce(MonitoredSession) -> MonitoredSession) {
         let mut session = lock(&self.0.session);
         let before = session.status();
         *session = transition(std::mem::take(&mut *session));
@@ -105,12 +119,16 @@ impl SessionHandle {
                 "[claude-hooks] terminal {}: {cause}: {before:?} -> {after:?}",
                 self.0.terminal_id
             );
-            self.0.changed.store(true, Ordering::Release);
         } else {
             log::debug!(
                 "[claude-hooks] terminal {}: {cause}: status stays {after:?}",
                 self.0.terminal_id
             );
+        }
+        // An alert can be raised without the status changing, as when a turn
+        // ends that already seemed to be over.
+        if before != after || session.has_alert() {
+            self.0.changed.store(true, Ordering::Release);
         }
     }
 }
@@ -135,7 +153,8 @@ pub struct HookServer {
 
 impl HookServer {
     /// Listen in a new private directory under `$XDG_RUNTIME_DIR`, or the temp
-    /// directory. `changed` is set whenever any session's status changes.
+    /// directory. `changed` is set whenever any session's status changes or an
+    /// alert is waiting to be taken.
     pub fn start(changed: Arc<AtomicBool>) -> io::Result<Self> {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -538,6 +557,28 @@ mod tests {
         wait_for(&second, AgentStatus::Working);
         assert_eq!(first.session.status(), None);
         assert!(changed.load(Ordering::Acquire));
+        drop(server);
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
+    fn an_alert_without_a_change_of_status_is_announced() {
+        let (server, changed, base) = server();
+        let launch = server.prepare_launch().unwrap();
+        send(&launch, r#"{"hook_event_name":"UserPromptSubmit"}"#);
+        wait_for(&launch, AgentStatus::Working);
+        send(&launch, r#"{"hook_event_name":"Stop"}"#);
+        wait_for(&launch, AgentStatus::Waiting(Waiting::YourTurn));
+        assert_eq!(launch.session.take_alert(), Some(Waiting::YourTurn));
+        changed.store(false, Ordering::Release);
+
+        send(&launch, r#"{"hook_event_name":"Stop"}"#);
+        let start = Instant::now();
+        while !changed.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(5), "never announced");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(launch.session.take_alert(), Some(Waiting::YourTurn));
         drop(server);
         fs::remove_dir(base).unwrap();
     }

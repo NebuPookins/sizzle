@@ -13,10 +13,26 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AgentStatus {
     Working,
+    Waiting(Waiting),
+}
+
+/// Why a session is blocked on the user, from least to most urgent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Waiting {
     YourTurn,
     ApiError,
     NeedsAnswer,
     NeedsApproval,
+}
+
+impl AgentStatus {
+    /// `None` while Claude is working.
+    pub fn waiting(self) -> Option<Waiting> {
+        match self {
+            AgentStatus::Working => None,
+            AgentStatus::Waiting(waiting) => Some(waiting),
+        }
+    }
 }
 
 /// Nanoseconds since boot, on a monotonic clock that all processes share
@@ -352,21 +368,26 @@ impl ClaudeSession {
         match &self.activity {
             Activity::Unknown => None,
             Activity::Live { turn, waiting } => Some(match waiting.values().max() {
-                Some(PromptKind::Approval) => AgentStatus::NeedsApproval,
-                Some(PromptKind::Answer) => AgentStatus::NeedsAnswer,
+                Some(PromptKind::Approval) => AgentStatus::Waiting(Waiting::NeedsApproval),
+                Some(PromptKind::Answer) => AgentStatus::Waiting(Waiting::NeedsAnswer),
                 None => match turn {
                     Turn::Submitted | Turn::Working => AgentStatus::Working,
-                    Turn::Idle => AgentStatus::YourTurn,
-                    Turn::Failed => AgentStatus::ApiError,
+                    Turn::Idle => AgentStatus::Waiting(Waiting::YourTurn),
+                    Turn::Failed => AgentStatus::Waiting(Waiting::ApiError),
                 },
             }),
         }
     }
 
+    /// Whether an event that happened at `at` is too old to matter.
+    fn is_stale(&self, at: Timestamp) -> bool {
+        at < self.watermark
+    }
+
     /// The session after a hook event that happened at `at`.
     #[must_use]
     pub fn apply(self, at: Timestamp, event: &HookEvent) -> Self {
-        if at < self.watermark {
+        if self.is_stale(at) {
             return self;
         }
         let Self {
@@ -548,6 +569,132 @@ impl ClaudeSession {
     }
 }
 
+/// What brought about a change of status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    User,
+    /// Claude finished a turn.
+    ClaudeEndedTurn,
+    /// Anything else Claude did.
+    Claude,
+}
+
+impl HookEvent {
+    fn cause(&self) -> Cause {
+        match self {
+            HookEvent::Interrupted | HookEvent::SessionStarted => Cause::User,
+            HookEvent::Stopped { .. } | HookEvent::StopFailed => Cause::ClaudeEndedTurn,
+            HookEvent::PromptSubmitted
+            | HookEvent::Prompted { .. }
+            | HookEvent::PermissionNotification { .. }
+            | HookEvent::ToolFinished { .. }
+            | HookEvent::ElicitationResolved { .. }
+            | HookEvent::MainToolStarted
+            | HookEvent::IdleNotification
+            | HookEvent::BatchResolved { .. }
+            | HookEvent::AgentStopped { .. }
+            | HookEvent::SessionEnded => Cause::Claude,
+        }
+    }
+}
+
+/// Whether the user is still to be told that the session is waiting.
+#[derive(Clone, Copy, Debug, Default)]
+enum Alert {
+    #[default]
+    Quiet,
+    Pending,
+}
+
+/// A [`ClaudeSession`] that remembers whether it has become blocked on the user
+/// since they were last told.
+///
+/// An alert is raised, unless the user brought it about, when the session goes
+/// from working to waiting. The model can read "your turn" or "API error" while
+/// Claude is in fact carrying on, so it is also raised from those when Claude
+/// ends a turn or comes to be waiting on a prompt.
+///
+/// It lapses if the session stops waiting, or the user changes what it is
+/// waiting for, before [`Self::take_alert`] collects it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MonitoredSession {
+    session: ClaudeSession,
+    alert: Alert,
+}
+
+impl MonitoredSession {
+    pub fn status(&self) -> Option<AgentStatus> {
+        self.session.status()
+    }
+
+    /// See [`ClaudeSession::apply`].
+    #[must_use]
+    pub fn apply(self, at: Timestamp, event: &HookEvent) -> Self {
+        // Not just a no-op: a stale end of turn must not raise an alert either.
+        if self.session.is_stale(at) {
+            return self;
+        }
+        self.changed_by(event.cause(), |session| session.apply(at, event))
+    }
+
+    /// See [`ClaudeSession::typed`].
+    #[must_use]
+    pub fn typed(self, at: Timestamp, key: TypedKey) -> Self {
+        self.changed_by(Cause::User, |session| session.typed(at, key))
+    }
+
+    /// Whether [`Self::take_alert`] has something to give.
+    pub fn has_alert(&self) -> bool {
+        matches!(self.alert, Alert::Pending)
+    }
+
+    /// The pending alert, if any, saying what the session is waiting for now.
+    #[must_use]
+    pub fn take_alert(self) -> (Self, Option<Waiting>) {
+        let taken = match self.alert {
+            Alert::Quiet => None,
+            Alert::Pending => self.status().and_then(AgentStatus::waiting),
+        };
+        let rest = Self {
+            alert: Alert::Quiet,
+            ..self
+        };
+        (rest, taken)
+    }
+
+    fn changed_by(
+        self,
+        cause: Cause,
+        transition: impl FnOnce(ClaudeSession) -> ClaudeSession,
+    ) -> Self {
+        let before = self.status();
+        let session = transition(self.session);
+        let after = session.status();
+        let alert = match (after.and_then(AgentStatus::waiting), cause) {
+            (None, _) => Alert::Quiet,
+            (Some(_), Cause::User) if before != after => Alert::Quiet,
+            (Some(_), Cause::User) => self.alert,
+            (Some(now), Cause::Claude | Cause::ClaudeEndedTurn) => match before {
+                Some(AgentStatus::Working) => Alert::Pending,
+                Some(AgentStatus::Waiting(Waiting::YourTurn | Waiting::ApiError))
+                    if cause == Cause::ClaudeEndedTurn
+                        || matches!(now, Waiting::NeedsAnswer | Waiting::NeedsApproval) =>
+                {
+                    Alert::Pending
+                }
+                None
+                | Some(AgentStatus::Waiting(
+                    Waiting::YourTurn
+                    | Waiting::ApiError
+                    | Waiting::NeedsAnswer
+                    | Waiting::NeedsApproval,
+                )) => self.alert,
+            },
+        };
+        Self { session, alert }
+    }
+}
+
 /// Drop the prompts that `resolved` matches, because `agent` got past them.
 fn resolve(
     activity: Activity,
@@ -591,8 +738,12 @@ mod tests {
             })
     }
 
+    fn parse(input: &Value) -> Option<HookEvent> {
+        parse_hook_input(input.to_string().as_bytes()).expect("valid hook input")
+    }
+
     fn step(session: ClaudeSession, at: u64, input: &Value) -> ClaudeSession {
-        match parse_hook_input(input.to_string().as_bytes()).expect("valid hook input") {
+        match parse(input) {
             Some(event) => session.apply(Timestamp(at), &event),
             None => session,
         }
@@ -631,31 +782,34 @@ mod tests {
     fn events_map_to_statuses() {
         let prompt = hook("UserPromptSubmit");
         let cases = [
-            (vec![hook("SessionStart")], AgentStatus::YourTurn),
+            (
+                vec![hook("SessionStart")],
+                AgentStatus::Waiting(Waiting::YourTurn),
+            ),
             (vec![prompt.clone()], AgentStatus::Working),
             (
                 vec![prompt.clone(), tool("PermissionRequest", "Bash")],
-                AgentStatus::NeedsApproval,
+                AgentStatus::Waiting(Waiting::NeedsApproval),
             ),
             (
                 vec![prompt.clone(), tool("PermissionRequest", "AskUserQuestion")],
-                AgentStatus::NeedsAnswer,
+                AgentStatus::Waiting(Waiting::NeedsAnswer),
             ),
             (
                 vec![prompt.clone(), tool("PermissionRequest", "ExitPlanMode")],
-                AgentStatus::NeedsAnswer,
+                AgentStatus::Waiting(Waiting::NeedsAnswer),
             ),
             (
                 vec![prompt.clone(), tool("PreToolUse", "AskUserQuestion")],
-                AgentStatus::NeedsAnswer,
+                AgentStatus::Waiting(Waiting::NeedsAnswer),
             ),
             (
                 vec![prompt.clone(), tool("PreToolUse", "ExitPlanMode")],
-                AgentStatus::NeedsAnswer,
+                AgentStatus::Waiting(Waiting::NeedsAnswer),
             ),
             (
                 vec![prompt.clone(), hook("Elicitation")],
-                AgentStatus::NeedsAnswer,
+                AgentStatus::Waiting(Waiting::NeedsAnswer),
             ),
             (
                 vec![
@@ -691,16 +845,19 @@ mod tests {
             ),
             (
                 vec![prompt.clone(), permission_notification()],
-                AgentStatus::NeedsApproval,
+                AgentStatus::Waiting(Waiting::NeedsApproval),
             ),
-            (vec![prompt.clone(), hook("Stop")], AgentStatus::YourTurn),
+            (
+                vec![prompt.clone(), hook("Stop")],
+                AgentStatus::Waiting(Waiting::YourTurn),
+            ),
             (
                 vec![prompt.clone(), stop_with_background()],
                 AgentStatus::Working,
             ),
             (
                 vec![prompt.clone(), hook("StopFailure")],
-                AgentStatus::ApiError,
+                AgentStatus::Waiting(Waiting::ApiError),
             ),
             (
                 vec![
@@ -708,7 +865,7 @@ mod tests {
                     tool("PermissionRequest", "Bash"),
                     hook("Interrupt"),
                 ],
-                AgentStatus::YourTurn,
+                AgentStatus::Waiting(Waiting::YourTurn),
             ),
         ];
         for (inputs, expected) in cases {
@@ -729,8 +886,14 @@ mod tests {
         let start = json!({ "hook_event_name": "SessionStart", "source": "clear" });
         let in_order = step(step(run(&[hook("UserPromptSubmit")]), 10, &end), 11, &start);
         let reversed = step(step(run(&[hook("UserPromptSubmit")]), 11, &start), 10, &end);
-        assert_eq!(in_order.status(), Some(AgentStatus::YourTurn));
-        assert_eq!(reversed.status(), Some(AgentStatus::YourTurn));
+        assert_eq!(
+            in_order.status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
+        assert_eq!(
+            reversed.status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
     }
 
     #[test]
@@ -747,7 +910,10 @@ mod tests {
     #[test]
     fn an_idle_prompt_ends_a_turn_that_never_started() {
         let blocked = run(&[hook("UserPromptSubmit"), idle_notification()]);
-        assert_eq!(blocked.status(), Some(AgentStatus::YourTurn));
+        assert_eq!(
+            blocked.status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
 
         let started = run(&[
             hook("UserPromptSubmit"),
@@ -759,7 +925,8 @@ mod tests {
 
     #[test]
     fn unrelated_notifications_are_ignored() {
-        let auth = json!({ "hook_event_name": "Notification", "notification_type": "auth_success" });
+        let auth =
+            json!({ "hook_event_name": "Notification", "notification_type": "auth_success" });
         let session = run(&[hook("UserPromptSubmit"), auth]);
         assert_eq!(session.status(), Some(AgentStatus::Working));
     }
@@ -771,7 +938,10 @@ mod tests {
             tool("PreToolUse", "AskUserQuestion"),
             permission_notification(),
         ]);
-        assert_eq!(session.status(), Some(AgentStatus::NeedsAnswer));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsAnswer))
+        );
     }
 
     #[test]
@@ -781,14 +951,20 @@ mod tests {
             tool("PermissionRequest", "Bash"),
             sub(tool("PostToolUse", "Bash")),
         ]);
-        assert_eq!(main_waiting.status(), Some(AgentStatus::NeedsApproval));
+        assert_eq!(
+            main_waiting.status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval))
+        );
 
         let sub_waiting = run(&[
             hook("UserPromptSubmit"),
             sub(tool("PermissionRequest", "Bash")),
             tool("PostToolUse", "Bash"),
         ]);
-        assert_eq!(sub_waiting.status(), Some(AgentStatus::NeedsApproval));
+        assert_eq!(
+            sub_waiting.status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval))
+        );
     }
 
     #[test]
@@ -798,7 +974,10 @@ mod tests {
             tool("PermissionRequest", "Bash"),
             tool("PostToolUse", "Read"),
         ]);
-        assert_eq!(session.status(), Some(AgentStatus::NeedsApproval));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval))
+        );
     }
 
     #[test]
@@ -808,7 +987,10 @@ mod tests {
             sub(tool("PermissionRequest", "Bash")),
             stop_with_background(),
         ]);
-        assert_eq!(session.status(), Some(AgentStatus::NeedsApproval));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval))
+        );
     }
 
     #[test]
@@ -823,14 +1005,25 @@ mod tests {
             "MCP task",
             "something new",
         ] {
-            assert_eq!(status(&[kind]), Some(AgentStatus::YourTurn), "{kind}");
+            assert_eq!(
+                status(&[kind]),
+                Some(AgentStatus::Waiting(Waiting::YourTurn)),
+                "{kind}"
+            );
         }
         for kind in ["subagent", "workflow"] {
-            assert_eq!(status(&["shell", kind]), Some(AgentStatus::Working), "{kind}");
+            assert_eq!(
+                status(&["shell", kind]),
+                Some(AgentStatus::Working),
+                "{kind}"
+            );
         }
         let untyped = json!({ "hook_event_name": "Stop", "background_tasks": [{ "id": "t" }] });
         let session = run(&[hook("UserPromptSubmit"), untyped]);
-        assert_eq!(session.status(), Some(AgentStatus::YourTurn));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
     }
 
     #[test]
@@ -847,7 +1040,10 @@ mod tests {
     fn events_older_than_the_end_of_the_turn_are_ignored() {
         let stopped = step(run(&[hook("UserPromptSubmit")]), 10, &hook("Stop"));
         let session = step(stopped, 5, &tool("PermissionRequest", "Bash"));
-        assert_eq!(session.status(), Some(AgentStatus::YourTurn));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
     }
 
     #[test]
@@ -887,11 +1083,17 @@ mod tests {
             sub(tool("PermissionRequest", "Bash")),
             hook("UserPromptSubmit"),
         ]);
-        assert_eq!(session.status(), Some(AgentStatus::NeedsApproval));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval))
+        );
         let mut other = subagent_stop();
         other["agent_id"] = json!("sub-2");
         let session = step(session, 10, &other);
-        assert_eq!(session.status(), Some(AgentStatus::NeedsApproval));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval))
+        );
         let session = step(session, 11, &subagent_stop());
         assert_eq!(session.status(), Some(AgentStatus::Working));
     }
@@ -927,7 +1129,10 @@ mod tests {
             hook("Stop"),
             tool("PreToolUse", "AskUserQuestion"),
         ]);
-        assert_eq!(session.status(), Some(AgentStatus::NeedsAnswer));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsAnswer))
+        );
         let session = step(session, 10, &tool("PostToolUse", "AskUserQuestion"));
         assert_eq!(session.status(), Some(AgentStatus::Working));
     }
@@ -940,7 +1145,10 @@ mod tests {
             tool("PermissionRequest", "Write"),
         ]);
         let by_subagent = step(waiting.clone(), 10, &sub(hook("PostToolBatch")));
-        assert_eq!(by_subagent.status(), Some(AgentStatus::NeedsApproval));
+        assert_eq!(
+            by_subagent.status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval))
+        );
         let by_main = step(waiting, 10, &hook("PostToolBatch"));
         assert_eq!(by_main.status(), Some(AgentStatus::Working));
 
@@ -959,7 +1167,10 @@ mod tests {
             hook("Stop"),
             hook("PostToolBatch"),
         ]);
-        assert_eq!(session.status(), Some(AgentStatus::YourTurn));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
     }
 
     #[test]
@@ -972,13 +1183,19 @@ mod tests {
         assert_eq!(escape(by_subagent).status(), Some(AgentStatus::Working));
 
         let by_main = run(&[hook("UserPromptSubmit"), tool("PermissionRequest", "Bash")]);
-        assert_eq!(escape(by_main).status(), Some(AgentStatus::NeedsApproval));
+        assert_eq!(
+            escape(by_main).status(),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval))
+        );
     }
 
     #[test]
     fn escape_cancels_a_prompt_claude_has_not_started_on() {
         let submitted = run(&[hook("UserPromptSubmit")]);
-        assert_eq!(escape(submitted).status(), Some(AgentStatus::YourTurn));
+        assert_eq!(
+            escape(submitted).status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
 
         let started = run(&[hook("UserPromptSubmit"), tool("PreToolUse", "Bash")]);
         assert_eq!(escape(started).status(), Some(AgentStatus::Working));
@@ -988,7 +1205,10 @@ mod tests {
     fn a_hook_older_than_the_cancelling_escape_is_ignored() {
         let cancelled = escape(run(&[hook("UserPromptSubmit")]));
         let session = step(cancelled, 40, &hook("UserPromptSubmit"));
-        assert_eq!(session.status(), Some(AgentStatus::YourTurn));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
     }
 
     #[test]
@@ -1001,11 +1221,14 @@ mod tests {
     fn most_urgent_status_is_the_maximum() {
         let all = [
             AgentStatus::Working,
-            AgentStatus::NeedsApproval,
-            AgentStatus::YourTurn,
+            AgentStatus::Waiting(Waiting::NeedsApproval),
+            AgentStatus::Waiting(Waiting::YourTurn),
         ];
-        assert_eq!(all.into_iter().max(), Some(AgentStatus::NeedsApproval));
-        assert!(AgentStatus::YourTurn > AgentStatus::Working);
+        assert_eq!(
+            all.into_iter().max(),
+            Some(AgentStatus::Waiting(Waiting::NeedsApproval))
+        );
+        assert!(AgentStatus::Waiting(Waiting::YourTurn) > AgentStatus::Working);
     }
 
     #[test]
@@ -1013,5 +1236,218 @@ mod tests {
         let error = parse_hook_input(br#"{"hook_event_name": "secret-text"#).unwrap_err();
         assert!(!error.to_string().contains("secret-text"));
         assert!(parse_hook_input(br#"{"hook_event_name":"PostToolUse"}"#).is_err());
+    }
+
+    // ── Alerts ────────────────────────────────────────────────────────────
+
+    /// Feed hook inputs to a monitored session, one time unit apart.
+    fn monitor(inputs: &[Value]) -> MonitoredSession {
+        inputs
+            .iter()
+            .zip(1u64..)
+            .fold(
+                MonitoredSession::default(),
+                |session, (input, at)| match parse(input) {
+                    Some(event) => session.apply(Timestamp(at), &event),
+                    None => session,
+                },
+            )
+    }
+
+    fn alert_of(session: MonitoredSession) -> Option<Waiting> {
+        session.take_alert().1
+    }
+
+    #[test]
+    fn going_from_working_to_waiting_alerts() {
+        let prompt = hook("UserPromptSubmit");
+        let cases = [
+            (hook("Stop"), Waiting::YourTurn),
+            (hook("StopFailure"), Waiting::ApiError),
+            (
+                tool("PermissionRequest", "AskUserQuestion"),
+                Waiting::NeedsAnswer,
+            ),
+            (tool("PermissionRequest", "Bash"), Waiting::NeedsApproval),
+            (permission_notification(), Waiting::NeedsApproval),
+        ];
+        for (input, expected) in cases {
+            let inputs = [prompt.clone(), input];
+            assert_eq!(alert_of(monitor(&inputs)), Some(expected), "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn other_changes_are_silent() {
+        let prompt = hook("UserPromptSubmit");
+        let cases = [
+            vec![hook("SessionStart")],
+            vec![prompt.clone()],
+            // Nothing was known to be working.
+            vec![hook("Stop")],
+            vec![tool("PermissionRequest", "Bash")],
+            vec![prompt.clone(), stop_with_background()],
+            // The user did it.
+            vec![prompt.clone(), hook("Interrupt")],
+            vec![prompt.clone(), hook("SessionStart")],
+            vec![prompt.clone(), hook("SessionEnd")],
+        ];
+        for inputs in cases {
+            assert_eq!(alert_of(monitor(&inputs)), None, "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn escaping_a_submitted_prompt_is_silent() {
+        let session = monitor(&[hook("UserPromptSubmit")]).typed(Timestamp(5), TypedKey::Escape);
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
+        assert_eq!(alert_of(session), None);
+    }
+
+    #[test]
+    fn an_alert_is_taken_only_once() {
+        let (session, first) = monitor(&[hook("UserPromptSubmit"), hook("Stop")]).take_alert();
+        assert_eq!(first, Some(Waiting::YourTurn));
+        assert_eq!(alert_of(session), None);
+    }
+
+    #[test]
+    fn moving_between_waiting_states_does_not_alert_again() {
+        let (session, _) =
+            monitor(&[hook("UserPromptSubmit"), tool("PermissionRequest", "Bash")]).take_alert();
+        let session = session.apply(
+            Timestamp(5),
+            &HookEvent::Prompted {
+                agent: None,
+                source: PromptSource::Elicitation,
+                kind: PromptKind::Answer,
+            },
+        );
+        let session = session.apply(Timestamp(6), &HookEvent::StopFailed);
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::ApiError))
+        );
+        assert_eq!(alert_of(session), None);
+    }
+
+    #[test]
+    fn an_uncollected_alert_reports_the_current_status() {
+        let session = monitor(&[
+            hook("UserPromptSubmit"),
+            tool("PermissionRequest", "Bash"),
+            hook("StopFailure"),
+        ]);
+        assert_eq!(alert_of(session), Some(Waiting::ApiError));
+    }
+
+    #[test]
+    fn an_uncollected_alert_lapses_when_the_wait_is_over() {
+        // As when a user's `PermissionRequest` hook approves by itself.
+        let approved = [
+            hook("UserPromptSubmit"),
+            tool("PermissionRequest", "Bash"),
+            tool("PostToolUse", "Bash"),
+        ];
+        assert_eq!(alert_of(monitor(&approved)), None);
+        let answered = monitor(&approved[..2]).typed(Timestamp(5), TypedKey::Enter);
+        assert_eq!(alert_of(answered), None);
+    }
+
+    /// A session whose submitted prompt was cancelled or merely seemed to be,
+    /// by an Esc stamped `at`.
+    fn escaped_at(at: u64) -> MonitoredSession {
+        monitor(&[hook("UserPromptSubmit")]).typed(Timestamp(at), TypedKey::Escape)
+    }
+
+    fn then(session: MonitoredSession, at: u64, input: &Value) -> MonitoredSession {
+        match parse(input) {
+            Some(event) => session.apply(Timestamp(at), &event),
+            None => session,
+        }
+    }
+
+    #[test]
+    fn a_turn_ending_after_it_seemed_over_alerts() {
+        // As when Esc only closed a menu, so Claude had carried on.
+        let session = then(escaped_at(5), 6, &hook("Stop"));
+        assert_eq!(alert_of(session), Some(Waiting::YourTurn));
+
+        // As when Claude carries on by itself, without using a tool.
+        let (session, _) = monitor(&[hook("UserPromptSubmit"), hook("Stop")]).take_alert();
+        assert_eq!(
+            alert_of(then(session, 5, &hook("Stop"))),
+            Some(Waiting::YourTurn)
+        );
+
+        // As on an automatic retry that succeeds.
+        let (session, _) = monitor(&[hook("UserPromptSubmit"), hook("StopFailure")]).take_alert();
+        assert_eq!(
+            alert_of(then(session, 5, &hook("Stop"))),
+            Some(Waiting::YourTurn)
+        );
+    }
+
+    #[test]
+    fn a_prompt_raised_after_the_turn_seemed_over_alerts() {
+        let cases = [
+            (hook("Stop"), "AskUserQuestion", Waiting::NeedsAnswer),
+            (hook("StopFailure"), "AskUserQuestion", Waiting::NeedsAnswer),
+            (hook("Stop"), "ExitPlanMode", Waiting::NeedsAnswer),
+        ];
+        for (ending, name, expected) in cases {
+            let (session, _) = monitor(&[hook("UserPromptSubmit"), ending]).take_alert();
+            let session = then(session, 5, &tool("PreToolUse", name));
+            assert_eq!(alert_of(session), Some(expected), "{name}");
+        }
+        let session = then(escaped_at(5), 6, &tool("PermissionRequest", "Bash"));
+        assert_eq!(alert_of(session), Some(Waiting::NeedsApproval));
+    }
+
+    #[test]
+    fn an_end_of_turn_older_than_the_users_change_is_silent() {
+        let session = then(escaped_at(5), 4, &hook("Stop"));
+        assert_eq!(alert_of(session), None);
+        let session = then(escaped_at(5), 4, &hook("StopFailure"));
+        assert_eq!(alert_of(session), None);
+
+        let interrupted = then(monitor(&[hook("UserPromptSubmit")]), 5, &hook("Interrupt"));
+        assert_eq!(alert_of(then(interrupted, 4, &hook("Stop"))), None);
+    }
+
+    #[test]
+    fn a_subagent_prompt_resolving_after_the_turn_ended_is_silent() {
+        let (session, _) = monitor(&[
+            hook("UserPromptSubmit"),
+            sub(tool("PermissionRequest", "Bash")),
+            hook("Stop"),
+        ])
+        .take_alert();
+        let session = then(session, 5, &sub(tool("PostToolUse", "Bash")));
+        assert_eq!(
+            session.status(),
+            Some(AgentStatus::Waiting(Waiting::YourTurn))
+        );
+        assert_eq!(alert_of(session), None);
+    }
+
+    #[test]
+    fn an_idle_notification_on_an_idle_session_is_silent() {
+        for ending in [hook("Stop"), hook("StopFailure")] {
+            let (session, _) = monitor(&[hook("UserPromptSubmit"), ending]).take_alert();
+            assert_eq!(alert_of(then(session, 5, &idle_notification())), None);
+        }
+    }
+
+    #[test]
+    fn a_later_wait_alerts_again() {
+        let (session, _) = monitor(&[hook("UserPromptSubmit"), hook("Stop")]).take_alert();
+        let session = session
+            .apply(Timestamp(5), &HookEvent::PromptSubmitted)
+            .apply(Timestamp(6), &HookEvent::StopFailed);
+        assert_eq!(alert_of(session), Some(Waiting::ApiError));
     }
 }

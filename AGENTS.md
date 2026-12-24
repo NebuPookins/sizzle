@@ -45,6 +45,7 @@ The binary will be at `target/release/sizzle-gtk`.
 - Rust log level is controlled via the `RUST_LOG` env var. The default shows errors only, so use `RUST_LOG=info` when debugging.
 - Plain `cargo build` at the repo root builds `target/debug/sizzle` (the root package), not `sizzle-gtk`. For `target/debug/sizzle-gtk`, use `cargo build -p sizzle-gtk`. Plain `cargo test` also covers only the root package, so use `--workspace`.
 - Never run a test copy of the app against the real config: each running Sizzle writes back its own copy of all of `db.json`, so two undo each other's changes. Set `XDG_CONFIG_HOME` to a scratch directory. For testing the GUI headlessly, see `docs/learnings/headless-gui-testing.md`.
+- Most source files aren't rustfmt-clean, so never run `cargo fmt`. Running `rustfmt` on `lib.rs` also reformats its modules. Only format files that already pass `rustfmt --check`.
 
 ## Claude session status
 The project list shows whether a Claude Code session launched from Sizzle is working or waiting for you.
@@ -55,6 +56,8 @@ The project list shows whether a Claude Code session launched from Sizzle is wor
 - **Hook command**: a symlink to `/proc/<sizzle pid>/exe` in the server's private directory, so hooks keep working after the binary is rebuilt or replaced.
 - **Hook contract**: `sizzle hook` must print nothing to stdout and exit 0, and is dispatched before GTK init. Its failures go to `~/.local/state/sizzle/claude-hook.log`. Never log prompt text or tool inputs. Timestamps are `CLOCK_BOOTTIME`, not wall clock.
 - **Don't make the hooks `async`** to save the ~10 ms per call: a late `PostToolUse` could clear a newer prompt from the same tool.
+- **Alerts**: a terminal going from working to any waiting status (or from "your turn"/API error to a finished turn or a prompt) chimes (`canberra-gtk-play`, optional) and, if no Sizzle window has focus, sends a `gio::Notification`; clicking it opens that terminal. Changes the user made (Esc, `Interrupted`, `SessionStarted`) are silent. The rule is `MonitoredSession`, decided at the moment of transition because the UI only polls every 250 ms; delivery is in `sizzle-gtk/src/alerts.rs`.
+- **Notification clicks** rely on GLib's `org.freedesktop.Notifications` backend, which handles actions in-process. GLib prefers `org.gtk.Notifications` where present (GNOME), which activates apps by bus name, and a `NON_UNIQUE` app owns none, so clicks are not expected to work there (untested). With dunst's default config, left-click only dismisses; middle-click runs the action.
 - **Debugging**: run with `RUST_LOG=info` to see status transitions.
 - **Non-obvious events** (checked against Claude Code 2.1.356):
   - `UserPromptSubmit` also fires when a background subagent reports back or a scheduled task fires, so it keeps subagent prompts; `SubagentStop` drops them.
@@ -70,4 +73,5 @@ The project list shows whether a Claude Code session launched from Sizzle is wor
   - Claude continuing by itself without using a tool (e.g. a text-only reply to a blocking `Stop` hook) still reads "your turn".
   - Esc that only closes a menu before the turn's first tool use shows "your turn" while Claude is still working.
   - A preset that passes its own `--settings` replaces Sizzle's (Claude uses only the last one), so it reports nothing; a warning is logged.
+  - A wait that something else resolves (a `PermissionRequest` hook that approves, a blocking `Stop` hook, `/goal`) still alerts, since nothing distinguishes it when it is raised.
   - Manually started sessions, Codex, and settings with `disableAllHooks` report nothing.

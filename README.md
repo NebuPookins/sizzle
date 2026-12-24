@@ -25,6 +25,7 @@ Sizzle is open source and usable now, but it is still early-stage and developer-
 - Displays README and other markdown/text files in-app so you can recover context quickly.
 - Opens project-rooted terminal sessions for an AI agent and shell workflow.
 - Lets you keep multiple projects active while switching between them.
+- Chimes when a Claude Code session stops to wait for you, and shows a desktop notification if Sizzle isn't focused.
 - Stores scan settings and project metadata in a local config directory.
 
 ## Requirements
@@ -33,6 +34,7 @@ Sizzle is open source and usable now, but it is still early-stage and developer-
 - **GTK4 development libraries** (Linux only for now)
 - A supported shell on your system
 - `claude` and/or `codex` installed on your `PATH` if you want to launch those agents from inside the app
+- Optional: `canberra-gtk-play` (from libcanberra) and a freedesktop sound theme, for the chime
 
 On Debian/Ubuntu:
 
