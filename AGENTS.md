@@ -46,6 +46,7 @@ The binary will be at `target/release/sizzle-gtk`.
 - Plain `cargo build` at the repo root builds `target/debug/sizzle` (the root package), not `sizzle-gtk`. For `target/debug/sizzle-gtk`, use `cargo build -p sizzle-gtk`. Plain `cargo test` also covers only the root package, so use `--workspace`.
 - Never run a test copy of the app against the real config: each running Sizzle writes back its own copy of all of `db.json`, so two undo each other's changes. Set `XDG_CONFIG_HOME` to a scratch directory. For testing the GUI headlessly, see `docs/learnings/headless-gui-testing.md`.
 - Most source files aren't rustfmt-clean, so never run `cargo fmt`. Running `rustfmt` on `lib.rs` also reformats its modules. Only format files that already pass `rustfmt --check`.
+- Side panels (project list, git) use `SidePaned` in `side_paned.rs`, not a bare `GtkPaned`. `GtkPaned` turns a width squeezed by a narrow window into the new normal, and `set_resize_*_child(false)` alone doesn't prevent it. Never save a width that came from layout, only from a user's divider move. The Explorer and agent/shell splits are still bare `GtkPaned`s.
 
 ## Claude session status
 The project list shows whether a Claude Code session launched from Sizzle is working or waiting for you.

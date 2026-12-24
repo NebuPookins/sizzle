@@ -4,6 +4,8 @@ pub mod kanban;
 mod alerts;
 pub(crate) mod timer;
 mod project_list;
+mod panel_layout;
+mod side_paned;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +32,7 @@ use sizzle_core::claude_hooks::{
 use sizzle_core::claude_status::{AgentStatus, Waiting};
 use sizzle_core::{scan_projects, AgentCommand, AgentPreset, MetadataStore, ProjectMeta, ScanSettings, ScannedProject};
 use crate::kanban::KanbanBoardWidget;
+use crate::side_paned::{PanelPrefs, SidePaned};
 use crate::timer::TimerSlot;
 
 // ── App state ─────────────────────────────────────────────────────────────
@@ -111,6 +114,7 @@ struct ShellTabContext {
 
 struct AppState {
     store: Arc<MetadataStore>,
+    panel_prefs: Rc<PanelPrefs>,
     /// The scanned projects, paired with a search-cache index that's always
     /// kept in sync with it. See `project_list::ProjectList`.
     project_list: ProjectList,
@@ -395,6 +399,8 @@ fn build_ui(
 
     let project_stack = Stack::builder()
         .transition_type(StackTransitionType::None)
+        // Only the visible page should limit how narrow the window can be.
+        .hhomogeneous(false)
         .hexpand(true)
         .vexpand(true)
         .build();
@@ -406,12 +412,12 @@ fn build_ui(
     project_stack.add_named(&placeholder, Some("__placeholder__"));
     project_stack.set_visible_child_name("__placeholder__");
 
-    let outer_paned = Paned::new(Orientation::Horizontal);
-    outer_paned.set_start_child(Some(&left));
-    outer_paned.set_end_child(Some(&project_stack));
-    outer_paned.set_position(240);
-    outer_paned.set_shrink_start_child(true);
-    outer_paned.set_shrink_end_child(false);
+    let panel_prefs = PanelPrefs::load(store.clone());
+    let outer_paned = SidePaned::projects(&left, &project_stack, &panel_prefs);
+    app.connect_shutdown({
+        let panel_prefs = panel_prefs.clone();
+        move |_| panel_prefs.flush()
+    });
 
     let window = ApplicationWindow::builder()
         .application(app)
@@ -436,6 +442,7 @@ fn build_ui(
 
     let state = Rc::new(RefCell::new(AppState {
         store: store.clone(),
+        panel_prefs,
         project_list: ProjectList::new(projects),
         project_widgets: HashMap::new(),
         project_stack: project_stack.clone(),
@@ -1897,6 +1904,8 @@ fn select_project(state: &State, path: &str) {
             let mut tab_meta: HashMap<gtk4::glib::Object, TabPageMeta> = HashMap::new();
             notebook.set_hexpand(true);
             notebook.set_vexpand(true);
+            // Many tabs scroll rather than force the page wide.
+            notebook.set_scrollable(true);
 
             let md_files = sizzle_core::files::get_markdown_files(path.clone());
             for md_path in &md_files {
@@ -2124,11 +2133,7 @@ fn select_project(state: &State, path: &str) {
             // Wrap project content + git status in a horizontal Paned so the
             // git panel is only shown when a project is active, not when
             // viewing the kanban board or placeholder.
-            let project_paned = Paned::new(Orientation::Horizontal);
-            project_paned.set_start_child(Some(&project_box));
-            project_paned.set_end_child(Some(&git_container));
-            project_paned.set_position(700);
-            project_paned.set_shrink_start_child(false);
+            let project_paned = SidePaned::git(&project_box, &git_container, &st.panel_prefs);
 
             st.project_stack.add_named(&project_paned, Some(&path));
             st.project_widgets.insert(

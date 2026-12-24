@@ -11,6 +11,7 @@ pub use agent_command::{AgentCommand, AgentCommandError};
 pub use metadata::{
     MetadataStore, ProjectMeta, ProjectTag, ProjectTagOverride, ProjectMarker,
     ScanSettings, AgentPreset,
+    PanelWidth, PanelWidths,
 };
 pub use scanner::{ScannedProject, TagDetector, scan_projects};
 pub use kanban::{KanbanBoard, KanbanColumn, KanbanCard, AgentBlock};

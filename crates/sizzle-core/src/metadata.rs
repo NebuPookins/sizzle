@@ -46,6 +46,61 @@ pub struct ScanSettings {
     pub manual_project_roots: Vec<String>,
 }
 
+/// Preferred width in pixels of a side panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PanelWidth(i32);
+
+impl PanelWidth {
+    const MAX: i32 = 4000;
+
+    /// Clamped to `0..=4000`.
+    pub fn new(pixels: i32) -> Self {
+        Self(pixels.clamp(0, Self::MAX))
+    }
+
+    pub fn get(self) -> i32 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelWidths {
+    /// The project list, shared by the whole window.
+    pub projects: PanelWidth,
+    /// The git panel, shared by all projects.
+    pub git: PanelWidth,
+}
+
+impl Default for PanelWidths {
+    fn default() -> Self {
+        Self {
+            projects: PanelWidth::new(240),
+            git: PanelWidth::new(300),
+        }
+    }
+}
+
+/// Never fails: a bad width must not get the whole database treated as corrupt.
+fn lenient_panel_widths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PanelWidths, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let defaults = PanelWidths::default();
+    let width = |key: &str, default: PanelWidth| match value.get(key) {
+        None => default,
+        Some(raw) => match raw.as_u64() {
+            Some(pixels) => PanelWidth::new(i32::try_from(pixels).unwrap_or(i32::MAX)),
+            None => {
+                log::warn!("[sizzle] Ignoring invalid panelWidths.{key} in db.json: {raw}");
+                default
+            }
+        },
+    };
+    Ok(PanelWidths {
+        projects: width("projects", defaults.projects),
+        git: width("git", defaults.git),
+    })
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DB {
@@ -56,6 +111,8 @@ struct DB {
     agent_presets: Vec<AgentPreset>,
     #[serde(default)]
     kanban_board: Option<crate::kanban::KanbanBoard>,
+    #[serde(default, deserialize_with = "lenient_panel_widths")]
+    panel_widths: PanelWidths,
 }
 
 pub struct MetadataStore {
@@ -380,6 +437,16 @@ impl MetadataStore {
         db.agent_presets
     }
 
+    pub fn get_panel_widths(&self) -> PanelWidths {
+        self.read_db().panel_widths
+    }
+
+    pub fn set_panel_widths(&self, widths: PanelWidths) -> Result<(), String> {
+        let mut db = self.read_db();
+        db.panel_widths = widths;
+        self.write_db(&db)
+    }
+
     pub fn get_kanban_board(&self) -> crate::kanban::KanbanBoard {
         let db = self.read_db();
         db.kanban_board.clone().unwrap_or(crate::kanban::KanbanBoard::default_board())
@@ -405,6 +472,45 @@ mod tests {
             projects: HashMap::from([(path.to_string(), ProjectMeta::default())]),
             ..DB::default()
         }
+    }
+
+    fn widths_loaded_from(json: &str) -> PanelWidths {
+        let config_dir = test_dir();
+        fs::create_dir_all(&config_dir).unwrap();
+        let store = MetadataStore::new(config_dir.clone());
+        fs::write(&store.db_path, json).unwrap();
+        let widths = store.get_panel_widths();
+        fs::remove_dir_all(config_dir).unwrap();
+        widths
+    }
+
+    #[test]
+    fn db_without_panel_widths_loads_the_defaults() {
+        assert_eq!(widths_loaded_from(r#"{"projects": {}}"#), PanelWidths::default());
+    }
+
+    #[test]
+    fn absurd_panel_widths_are_replaced_without_losing_the_rest() {
+        let widths = widths_loaded_from(
+            r#"{"projects": {}, "panelWidths": {"projects": -5, "git": 99999999999}}"#,
+        );
+        assert_eq!(widths.projects, PanelWidths::default().projects);
+        assert_eq!(widths.git, PanelWidth::new(i32::MAX));
+        assert_eq!(
+            widths_loaded_from(r#"{"projects": {}, "panelWidths": "wide"}"#),
+            PanelWidths::default()
+        );
+    }
+
+    #[test]
+    fn saved_panel_widths_are_read_back() {
+        let config_dir = test_dir();
+        let widths = PanelWidths { projects: PanelWidth::new(180), git: PanelWidth::new(420) };
+        MetadataStore::new(config_dir.clone()).set_panel_widths(widths).unwrap();
+
+        assert_eq!(MetadataStore::new(config_dir.clone()).get_panel_widths(), widths);
+
+        fs::remove_dir_all(config_dir).unwrap();
     }
 
     #[test]
